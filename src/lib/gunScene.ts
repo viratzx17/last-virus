@@ -4,6 +4,7 @@
 // weighty sway springs, bouncing shells. Pools: 8 shells / 8 tracers / 4 smoke.
 
 import * as THREE from "three";
+import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import type { GunKind } from "./settings";
 
 export type GunQuality = "high" | "medium" | "low";
@@ -172,6 +173,14 @@ export class GunScene {
     this.camera = new THREE.PerspectiveCamera(72, 1, 0.05, 60);
     this.camera.position.set(0, 0, 0);
 
+    // धातु पर असली जैसी चमक (सिर्फ़ तेज़ फ़ोन पर)
+    if (!this.lowSpec) {
+      const pm = new THREE.PMREMGenerator(this.renderer);
+      this.scene.environment = pm.fromScene(new RoomEnvironment(), 0.04).texture;
+      this.scene.environmentIntensity = 0.6;
+      pm.dispose();
+    }
+
     this.smokeTex = makeSmokeTexture();
     this.flashTex = makeFlashTexture();
 
@@ -276,11 +285,11 @@ export class GunScene {
     return {
       dark: this.mat(0x23262e, 0.7, 0.4),
       darker: this.mat(0x14161b, 0.6, 0.5),
-      accent: this.mat(0xff7a1a, 0.4, 0.4, 0xff5a00, 0.55),
+      accent: this.mat(0x4a4538, 0.45, 0.6),
       gripMat: this.mat(0x2e333b, 0.3, 0.8),
-      steel: this.mat(0x9aa2ad, 0.9, 0.25),
-      glowCyan: this.mat(0x0affc2, 0.2, 0.3, 0x0affc2, 1.6),
-      glowRed: this.mat(0xff2444, 0.2, 0.3, 0xff2444, 1.4),
+      steel: this.mat(0x6b7078, 0.95, 0.32),
+      glowCyan: this.mat(0x1a1d22, 0.8, 0.35),
+      glowRed: this.mat(0x2a2d33, 0.8, 0.35),
       glove: this.mat(0x1b1e24, 0.15, 0.9),
       glovePad: this.mat(0x3a4048, 0.4, 0.6),
       skinGuard: this.mat(0x101216, 0.2, 0.9),
@@ -377,14 +386,14 @@ export class GunScene {
     g.add(this.box(0.07, 0.055, 0.015, darker, 0, 0.17, 0.02));
     const glass = new THREE.Mesh(
       new THREE.PlaneGeometry(0.055, 0.04),
-      new THREE.MeshBasicMaterial({ color: 0x33ffee, transparent: true, opacity: 0.22, side: THREE.DoubleSide })
+      new THREE.MeshBasicMaterial({ color: 0x223344, transparent: true, opacity: 0.22, side: THREE.DoubleSide })
     );
     glass.position.set(0, 0.17, 0.02);
     g.add(glass);
-    g.add(this.ball(0.004, new THREE.MeshBasicMaterial({ color: 0x00ffcc }), 0, 0.17, 0.02));
+    g.add(this.ball(0.004, new THREE.MeshBasicMaterial({ color: 0xcc2222 }), 0, 0.17, 0.02));
     const ring = new THREE.Mesh(
       new THREE.TorusGeometry(0.012, 0.0012, this.seg(6, 4), this.seg(24, 10)),
-      new THREE.MeshBasicMaterial({ color: 0x00ffcc })
+      new THREE.MeshBasicMaterial({ color: 0xcc2222 })
     );
     ring.position.set(0, 0.17, 0.02);
     g.add(ring);
@@ -421,7 +430,7 @@ export class GunScene {
     g.add(muzzle);
     // sights
     g.add(this.box(0.008, 0.02, 0.008, darker, 0, 0.078, -0.2));
-    g.add(this.ball(0.005, new THREE.MeshBasicMaterial({ color: 0x0affc2 }), 0, 0.088, -0.2));
+    g.add(this.ball(0.005, new THREE.MeshBasicMaterial({ color: 0xdddddd }), 0, 0.088, -0.2));
     g.add(this.box(0.03, 0.018, 0.01, darker, 0, 0.076, 0.0));
     // grip + trigger
     const grip = this.box(0.055, 0.13, 0.06, gripMat, 0, -0.1, 0.06);
@@ -491,7 +500,7 @@ export class GunScene {
       g.add(this.cyl(0.011, 0.011, 0.045, glowRed, 0.055, 0.03, 0.02 + i * 0.05, 0));
     }
     // bead sight
-    g.add(this.ball(0.005, new THREE.MeshBasicMaterial({ color: 0xffb02d }), 0, 0.062, -0.46));
+    g.add(this.ball(0.005, new THREE.MeshBasicMaterial({ color: 0xdddddd }), 0, 0.062, -0.46));
     // shell (reload में load होता दिखता है)
     const mag = new THREE.Group();
     mag.add(this.cyl(0.016, 0.016, 0.06, accent, 0, 0, 0, 0.3));

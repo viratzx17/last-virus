@@ -17,7 +17,7 @@ import { TargetTracker, type PartialItem, type TrackedTarget } from "./lib/targe
 import { OrientationManager, type DisplayRot } from "./lib/orientation";
 import { NetSession, randomCode, type MatchState, type Role } from "./lib/net";
 import {
-  loadSettings, saveSettings, getBest, setBest, safetyAcked, ackSafety,
+  lowMode, loadSettings, saveSettings, getBest, setBest, safetyAcked, ackSafety,
   type Settings, type Difficulty, type RobotsMode, type GunKind,
 } from "./lib/settings";
 import { hitTest } from "./lib/hitTest";
@@ -492,7 +492,7 @@ export default function App() {
     setError("");
     try {
       // 1280x720 (low-end पर 640x480)
-      const q = benchDoneRef.current ? qualityRef.current : "medium";
+      const q = lowMode() ? "low" : benchDoneRef.current ? qualityRef.current : "medium";
       const idealW = q === "low" ? 640 : 1280;
       const idealH = q === "low" ? 480 : 720;
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -619,7 +619,7 @@ export default function App() {
   function applyBenchQuality(q: GunQuality, fps: number) {
     qualityRef.current = q;
     setEffQuality(q);
-    detectMsRef.current = q === "high" ? 84 : q === "medium" ? 100 : 125;
+    detectMsRef.current = q === "high" ? 84 : q === "medium" ? 100 : 160;
     audio.setReverbLight(q === "low");
     setBenchChip(fps > 0 ? `Auto quality: ${q} (${fps} FPS)` : `Auto quality: ${q}`);
   }
@@ -633,6 +633,7 @@ export default function App() {
       return;
     }
     benchDoneRef.current = true;
+    if (lowMode()) { applyBenchQuality("low", 0); return; }
     qualityRef.current = "medium"; // test पूरा होने तक safe default
     setEffQuality("medium");
     setBenchChip("GPU test चल रहा…");
@@ -1611,7 +1612,7 @@ export default function App() {
         gunRef.current.setRecoilMul(GUN_SPECS[gunKindRef.current].recoilMul);
       } catch { /* WebGL unavailable — HUD still works */ }
     }
-    if (poseEngine.mode === "main") detectMsRef.current = 125; // main-thread fallback: 8/s
+    if (poseEngine.mode === "main") detectMsRef.current = qualityRef.current === "low" ? 200 : 125; // main-thread fallback: 8/s
     // ---- orientation: resize + orientationchange + screen.orientation ----
     const orient = new OrientationManager();
     orientRef.current = orient;
@@ -2000,7 +2001,7 @@ export default function App() {
       // rotation: pose हर बार; hand/seg बारी-बारी (low-end पर seg और कम)
       const rot = rotRef.current;
       // frame का असली आकार रखो (दबा/खिंचा इंसान पहचान में नहीं आता)
-      const long = lowQ ? 320 : 416;
+      const long = lowQ ? 320 : 480;
       const k = long / Math.max(video.videoWidth, video.videoHeight);
       const sw = Math.round(video.videoWidth * k), sh = Math.round(video.videoHeight * k);
       const cw = rot ? sh : sw, chh = rot ? sw : sh;
@@ -2016,7 +2017,8 @@ export default function App() {
       // crop बारी-बारी: खोए enemy के आसपास (velocity drift सहित), नहीं तो
       // crosshair-zoom crop (दूर के enemy के लिए) — low पर कम बार
       let roi: Roi | null = null;
-      const cropTurn = seq % (lowQ ? 6 : 3) === 0;
+      const anyHuman = trackerRef.current!.list.some((t) => t.kind === "human" && t.visible && t.alive);
+      const cropTurn = !anyHuman && seq % (lowQ ? 4 : 3) === 0;
       if (poseEngine.mode === "worker" && !pendingCropRef.current && cropTurn) {
         const lost = trackerRef.current!.lostTargets(ts, 4000);
         if (lost.length > 0) {
@@ -2154,6 +2156,8 @@ export default function App() {
     const renderLoop = () => {
       raf = requestAnimationFrame(renderLoop);
       const now = performance.now();
+      // low-end: 30 FPS पर सीमित (कम गर्मी, स्थिर चाल)
+      if (qualityRef.current === "low" && now - lastFrame < 30) return;
       const dt = Math.min(0.05, (now - lastFrame) / 1000);
       lastFrame = now;
 
@@ -2264,7 +2268,7 @@ export default function App() {
       try { gunRef.current?.setQuality(q); } catch { /* ignore */ }
       audio.setReverbLight(q === "low");
       // main-thread fallback हमेशा 8/s (spec) — worker पर quality-wise 12/10/8
-      detectMsRef.current = poseEngine.mode === "main" ? 125 : q === "high" ? 84 : q === "medium" ? 100 : 125;
+      detectMsRef.current = poseEngine.mode === "main" ? (q === "low" ? 200 : 125) : q === "high" ? 84 : q === "medium" ? 100 : 160;
       if (auto) {
         setQualityToast("📉 धीमे phone पर graphics auto-कम किए (smooth 30+ FPS के लिए)");
         later(() => setQualityToast(""), 3500);
@@ -2380,7 +2384,7 @@ export default function App() {
       g.strokeStyle = color;
       g.lineWidth = 3;
       g.shadowColor = color;
-      g.shadowBlur = 8;
+      g.shadowBlur = qualityRef.current === "low" ? 0 : 8;
       g.beginPath();
       g.moveTo(x, y + L); g.lineTo(x, y); g.lineTo(x + L, y);
       g.moveTo(x + w - L, y); g.lineTo(x + w, y); g.lineTo(x + w, y + L);
@@ -2700,7 +2704,7 @@ export default function App() {
       g.rotate(ang);
       g.fillStyle = `rgba(255,45,85,${Math.min(1, dd.life)})`;
       g.shadowColor = "#ff2d55";
-      g.shadowBlur = 12;
+      g.shadowBlur = qualityRef.current === "low" ? 0 : 12;
       g.beginPath();
       g.moveTo(18, 0);
       g.lineTo(-8, -12);

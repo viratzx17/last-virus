@@ -91,3 +91,11 @@ export function ackSafety() {
     localStorage.setItem(SAFETY_KEY, "1");
   } catch { /* ignore */ }
 }
+
+// ---- low-end device (4GB तक RAM या 4 तक CPU cores) ----
+export function lowMode(): boolean {
+  const q = loadSettings().quality;
+  if (q !== "auto") return q === "low";
+  const n = navigator as Navigator & { deviceMemory?: number };
+  return (n.deviceMemory ?? 8) <= 4 || (n.hardwareConcurrency || 8) <= 4;
+}

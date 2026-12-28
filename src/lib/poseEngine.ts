@@ -4,13 +4,16 @@
 // Busy हो तो नया frame drop। Crop/zoom search के लिए ROI echo।
 
 import { PoseLandmarker, FilesetResolver } from "@mediapipe/tasks-vision";
+import { lowMode } from "./settings";
 
 // ⚠️ node_modules/@mediapipe/tasks-vision/package.json के version से match रखो
 const MP_VERSION = "1.5.0";
 const WASM_URL = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MP_VERSION}/wasm`;
 const ESM_URL = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MP_VERSION}/vision_bundle.mjs`;
-const POSE_URL =
-  "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task";
+const poseUrl = () => {
+  const m = lowMode() ? "lite" : "full";
+  return `https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_${m}/float16/1/pose_landmarker_${m}.task`;
+};
 const HAND_URL =
   "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task";
 const SEG_URL =
@@ -118,9 +121,9 @@ export function zonesFromArray(lm: number[][]): HitZones | null {
   if (confident.length < 6) return null;
   // सिर्फ़ इंसान: कम से कम 5 landmarks साफ़ दिखें और चेहरा/कंधे/कूल्हे में से कुछ हो
   let strong = 0;
-  for (let i = 0; i < lm.length; i++) if ((lm[i][2] ?? 1) > 0.55) strong++;
-  const core = [0, 7, 8, 11, 12, 23, 24].some((i) => lm[i] && (lm[i][2] ?? 1) > 0.55);
-  if (strong < 5 || !core) return null;
+  for (let i = 0; i < lm.length; i++) if ((lm[i][2] ?? 1) > 0.5) strong++;
+  const core = [0, 7, 8, 11, 12, 23, 24].some((i) => lm[i] && (lm[i][2] ?? 1) > 0.5);
+  if (strong < 3 || !core) return null;
   const pts: number[] = [];
   for (let i = 0; i < 33; i++) pts.push(lm[i]?.[0] ?? 0, lm[i]?.[1] ?? 0, lm[i]?.[2] ?? (lm[i] ? 1 : 0));
   const at = (idxs: number[]): Pt[] => {
@@ -175,11 +178,11 @@ function isHuman(c) { return c === 1 || c === 2 || c === 3 || c === 4; }
 self.import = async (u) => { const mod = await import(u); self.ModuleFactory = mod.default; };
 async function makePose(vision, del) {
   return await PoseLandmarker.createFromOptions(vision, {
-    baseOptions: { modelAssetPath: "${POSE_URL}", delegate: del },
+    baseOptions: { modelAssetPath: "${poseUrl()}", delegate: del },
     runningMode: "VIDEO",
     numPoses: 2,
-    minPoseDetectionConfidence: 0.55,
-    minPosePresenceConfidence: 0.55,
+    minPoseDetectionConfidence: 0.4,
+    minPosePresenceConfidence: 0.4,
     minTrackingConfidence: 0.5,
   });
 }
@@ -215,11 +218,11 @@ onmessage = async (e) => {
       }
       if (!pose) throw new Error("pose load fail");
       postMessage({ type: "progress", p: 0.55 });
-      for (const del of [delegate, "CPU"]) {
+      for (const del of m.low ? [] : [delegate, "CPU"]) {
         try { hand = await makeHand(vision, del); break; } catch (e2) { hand = null; }
       }
       postMessage({ type: "progress", p: 0.8 });
-      for (const del of [delegate, "CPU"]) {
+      for (const del of m.low ? [] : [delegate, "CPU"]) {
         try { seg = await makeSeg(vision, del); break; } catch (e3) { seg = null; }
       }
       postMessage({ type: "ready", delegate, hand: !!hand, seg: !!seg });
@@ -425,11 +428,11 @@ class PoseEngine {
       const vision = await FilesetResolver.forVisionTasks(WASM_URL);
       onProgress?.(0.55);
       this.landmarker = await PoseLandmarker.createFromOptions(vision, {
-        baseOptions: { modelAssetPath: POSE_URL, delegate: "GPU" },
+        baseOptions: { modelAssetPath: poseUrl(), delegate: "GPU" },
         runningMode: "VIDEO",
         numPoses: 2,
-        minPoseDetectionConfidence: 0.5,
-        minPosePresenceConfidence: 0.5,
+        minPoseDetectionConfidence: 0.4,
+        minPosePresenceConfidence: 0.4,
         minTrackingConfidence: 0.5,
       });
       this.mode = "main";
@@ -489,7 +492,7 @@ class PoseEngine {
           if (this.worker === w) this.worker = null;
           reject(new Error("WORKER_SPAWN_FAIL"));
         };
-        w.postMessage({ type: "init" });
+        w.postMessage({ type: "init", low: lowMode() });
       } catch {
         reject(new Error("WORKER_SPAWN_FAIL"));
       }

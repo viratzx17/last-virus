@@ -4,9 +4,9 @@ import type { HitZones, ZoneBox } from "./poseEngine";
 
 export type HitZone = "head" | "chest" | "limb";
 
-const VIS = 0.35;
-const ARMS: [number, number][] = [[11, 13], [13, 15], [15, 19], [12, 14], [14, 16], [16, 20]];
-const LEGS: [number, number][] = [[23, 25], [25, 27], [27, 31], [24, 26], [26, 28], [28, 32]];
+const VIS = 0.3;
+const ARMS: [number, number][] = [[11, 13], [13, 15], [15, 19], [15, 17], [15, 21], [12, 14], [14, 16], [16, 20], [16, 18], [16, 22]];
+const LEGS: [number, number][] = [[23, 25], [25, 27], [27, 31], [27, 29], [24, 26], [26, 28], [28, 32], [28, 30]];
 
 function segDist(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
   const dx = bx - ax, dy = by - ay;
