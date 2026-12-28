@@ -4,14 +4,16 @@
 // Busy हो तो नया frame drop। Crop/zoom search के लिए ROI echo।
 
 import { PoseLandmarker, FilesetResolver } from "@mediapipe/tasks-vision";
-import { lowMode } from "./settings";
+import { lowMode, loadSettings } from "./settings";
 
 // ⚠️ node_modules/@mediapipe/tasks-vision/package.json के version से match रखो
 const MP_VERSION = "1.5.0";
 const WASM_URL = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MP_VERSION}/wasm`;
 const ESM_URL = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MP_VERSION}/vision_bundle.mjs`;
 const poseUrl = () => {
-  const m = lowMode() ? "lite" : "full";
+  let slow = false;
+  try { slow = localStorage.getItem("ar_slow") === "1"; } catch { /* ignore */ }
+  const m = lowMode() || (slow && loadSettings().quality === "auto") ? "lite" : "full";
   return `https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_${m}/float16/1/pose_landmarker_${m}.task`;
 };
 const HAND_URL =

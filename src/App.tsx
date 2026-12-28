@@ -352,6 +352,9 @@ export default function App() {
   const lastBeepRef = useRef(-1);
   const qualityRef = useRef<GunQuality>("high");
   const detectMsRef = useRef(100);
+  const sentAtRef = useRef(0);
+  const inferMsRef = useRef(0);
+  const slowCountRef = useRef(0);
   const shakeRef = useRef(0);
   const sparksRef = useRef<Spark[]>([]);
   const sparkCursorRef = useRef(0);
@@ -1745,6 +1748,14 @@ export default function App() {
     const cCtx = cSmall.getContext("2d", { willReadFrequently: true });
     // detection result → FUSION (pose + hand + seg + color + motion + tracking)
     const onDetectResult = (res: DetectOut | null) => {
+      if (sentAtRef.current) {
+        const took = performance.now() - sentAtRef.current;
+        sentAtRef.current = 0;
+        inferMsRef.current = inferMsRef.current ? inferMsRef.current * 0.8 + took * 0.2 : took;
+        // लगातार धीमा = अगली बार हल्का model
+        slowCountRef.current = inferMsRef.current > 220 ? slowCountRef.current + 1 : 0;
+        if (slowCountRef.current === 25) { try { localStorage.setItem("ar_slow", "1"); } catch { /* ignore */ } }
+      }
       const now = performance.now();
       if (!res) {
         detectFailRef.current += 1;
@@ -1875,7 +1886,7 @@ export default function App() {
           const m = tracker.matchFor(d, used);
           const cur = frame && d.pts ? signatureOf(frame, d.pts) : null;
           // पहले से पहचाना enemy हो तो थोड़ी ढील; शरीर न दिखे तो पिछला नतीजा
-          const ok = cur && sig ? similarity(sig, cur) >= (m?.colorOk ? 0.5 : 0.6) : (m?.colorOk ?? false);
+          const ok = cur && sig ? similarity(sig, cur) >= (m?.colorOk ? 0.45 : 0.55) : (m?.colorOk ?? false);
           if (m) { m.colorOk = ok; m.colorAt = now; }
           if (ok) { matched.push(d); if (m) used.add(m.id); }
           else strangers.push(d);
@@ -1913,7 +1924,8 @@ export default function App() {
     };
 
     const detectTick = () => {
-      detectTimer = window.setTimeout(detectTick, detectMsRef.current);
+      const gap = Math.max(detectMsRef.current, Math.min(600, inferMsRef.current * 1.6));
+      detectTimer = window.setTimeout(detectTick, gap);
       if (pausedRef.current || document.hidden) return; // background में pause
       if (phaseRef.current === "finished") return;
       if (poseEngine.isBusy) {
@@ -1968,7 +1980,8 @@ export default function App() {
           roi = { x: rx, y: ry, w: rw, h: rh };
         } else {
           const w = Math.max(0.2, Math.min(0.5, 1 / zoomRef.current)); // scope के अंदर वाला हिस्सा
-          roi = { x: (1 - w) / 2, y: (1 - w) / 2, w, h: w };
+          const side = zoomRef.current > 1 ? 0.5 : [0.5, 0, 1][Math.floor(seq / (lowQ ? 4 : 3)) % 3];
+          roi = { x: (1 - w) * side, y: (1 - w) / 2, w, h: w };
         }
         dCtx.drawImage(
           video,
@@ -1982,6 +1995,8 @@ export default function App() {
       else tasks.seg = false;
       if (poseEngine.mode === "worker") {
         const roiSend = roi;
+        const busy = poseEngine.isBusy;
+        if (!busy) sentAtRef.current = performance.now();
         createImageBitmap(dCanvas).then(
           (bmp) => {
             const sent = poseEngine.requestDetect({ kind: "bitmap", bitmap: bmp, ts, tasks, roi: roiSend, rot }, onDetectResult);
@@ -1994,6 +2009,7 @@ export default function App() {
         );
       } else {
         if (roi) pendingCropRef.current = null; // main fallback: crop नहीं
+        sentAtRef.current = performance.now();
         poseEngine.requestDetect({ kind: "canvas", canvas: dCanvas, ts, rot }, onDetectResult);
       }
     };
