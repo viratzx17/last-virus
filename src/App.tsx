@@ -6,11 +6,7 @@ import {
   Sparkles, Play, User, Globe, Vibrate, ArrowLeft, Info, Medal, Swords,
 } from "lucide-react";
 import { audio } from "./lib/audioEngine";
-import {
-  adaptProfileToLight, calibrateGarment, defaultProfile, detectColorInBox, findColorBlobs, guessColorName,
-  lumaFromImageData, motionRatio, sampleCenter, segRatioInBox,
-  type CalibratedColor, type ColorBlob, type GarmentKind, type GarmentProfile, type HSV,
-} from "./lib/colorEngine";
+import { lumaFromImageData, motionRatio, segRatioInBox } from "./lib/colorEngine";
 import { poseEngine, handBoxFromArray, type DetectOut, type DetectTasks, type HitZones, type Roi, type SegResult, type ZoneBox } from "./lib/poseEngine";
 import { GunScene, type GunQuality } from "./lib/gunScene";
 import { TargetTracker, type PartialItem, type TrackedTarget } from "./lib/targets";
@@ -20,8 +16,10 @@ import {
   lowMode, loadSettings, saveSettings, getBest, setBest, safetyAcked, ackSafety,
   type Settings, type Difficulty, type RobotsMode, type GunKind,
 } from "./lib/settings";
+import { signatureOf, similarity, averageSig, type Sig } from "./lib/signature";
 import { hitTest } from "./lib/hitTest";
 import { updatePose, hasPose, toWorld, toScreen } from "./lib/motion";
+import { ScopeView } from "./components/ScopeView";
 import { GameHud } from "./components/GameHud";
 
 // ================= Constants =================
@@ -36,9 +34,11 @@ const SWITCH_MS = 600;
 const GUN_SPECS: Record<GunKind, { name: string; icon: string; mag: number; fireMs: number; base: number; recoilMul: number; shake: number }> = {
   pistol: { name: "Pistol", icon: "🔫", mag: 12, fireMs: 320, base: 15, recoilMul: 0.45, shake: 1.2 },
   rifle: { name: "Rifle", icon: "🎯", mag: 30, fireMs: 166, base: 10, recoilMul: 1.0, shake: 2.2 },
+  sniper: { name: "Sniper", icon: "🔭", mag: 5, fireMs: 1400, base: 80, recoilMul: 2.4, shake: 6 },
   shotgun: { name: "Shotgun", icon: "💥", mag: 6, fireMs: 900, base: 40, recoilMul: 2.3, shake: 6.5 },
 };
-const GUN_ORDER: GunKind[] = ["rifle", "pistol", "shotgun"];
+const GUN_ORDER: GunKind[] = ["rifle", "sniper", "pistol", "shotgun"];
+const ZOOMS: Record<GunKind, number[]> = { pistol: [1, 2], shotgun: [1, 2], rifle: [1, 2, 4], sniper: [1, 4, 8] };
 
 type Screen = "menu" | "howto" | "settings" | "singleSetup" | "onlineSetup" | "permission" | "lobby" | "game" | "over";
 type Mode = "single" | "online";
@@ -61,10 +61,6 @@ function gunDamage(gun: GunKind, z: Zone, t: TrackedTarget): number {
   if (z === "head") return base * 2; // headshot दोगुना
   if (z === "limb") return Math.round(base * 0.6);
   return base;
-}
-
-function opposite(c: "red" | "blue"): "red" | "blue" {
-  return c === "red" ? "blue" : "red";
 }
 
 /** video-normalized → screen px (object-fit: cover mapping)। */
@@ -235,7 +231,7 @@ export default function App() {
   });
   const [roomInput, setRoomInput] = useState("");
   const [roomCode, setRoomCode] = useState("");
-  const [myColor, setMyColor] = useState<"red" | "blue">("red");
+  const [myColor] = useState<"red" | "blue">("red");
   const [isHost, setIsHost] = useState(false);
   const [oppName, setOppName] = useState("");
   const [oppColor, setOppColor] = useState<"red" | "blue">("blue");
@@ -252,15 +248,11 @@ export default function App() {
 
   // ---- calibration (online) ----
   const [scanOpen, setScanOpen] = useState(false);
-  const [calibration, setCalibration] = useState<CalibratedColor | null>(null);
-  const [pantsCal, setPantsCal] = useState<GarmentProfile | null>(null);
-  const [shoesCal, setShoesCal] = useState<GarmentProfile | null>(null);
-  const [scanTarget, setScanTarget] = useState<GarmentKind>("shirt");
-  const [scanning, setScanning] = useState(false);
+  const [enemySig, setEnemySig] = useState<Sig | null>(null);
+  const enemySigRef = useRef<Sig | null>(null);
   const [displayRot, setDisplayRot] = useState<DisplayRot>(0);
   const [scanPct, setScanPct] = useState(0);
-  const [liveHint, setLiveHint] = useState("कैमरा opponent की पट्टी की ओर करें");
-  const [liveRgb, setLiveRgb] = useState("rgb(80,80,80)");
+  const [scanHint, setScanHint] = useState("");
   const [poseProgress, setPoseProgress] = useState(0);
   const [modelError, setModelError] = useState("");
   const [detectError, setDetectError] = useState(false);
@@ -323,12 +315,12 @@ export default function App() {
   const pausedRef = useRef(false);
   const ammoRef = useRef(GUN_SPECS[settings.lastGun].mag);
   const gunKindRef = useRef<GunKind>(settings.lastGun);
-  const magStateRef = useRef<Record<GunKind, number>>({ pistol: 12, rifle: 30, shotgun: 6 });
+  const magStateRef = useRef<Record<GunKind, number>>({ pistol: 12, rifle: 30, shotgun: 6, sniper: 5 });
   const switchingUntilRef = useRef(0);
   const firingHeldRef = useRef(false);
   const reloadTokenRef = useRef(0);
-  const [zoom, setZoom] = useState<1 | 2>(1);
-  const zoomRef = useRef<1 | 2>(1);
+  const [zoom, setZoom] = useState(1);
+  const zoomRef = useRef(1);
   // holes + dust pools
   const holesRef = useRef<Hole[]>([]);
   const holeCursorRef = useRef(0);
@@ -345,11 +337,6 @@ export default function App() {
   const lastFireRef = useRef(0);
   const lastLockSoundRef = useRef(0);
   const gyroRef = useRef({ x: 0, y: 0, moving: false, lastMove: 0, mag: 0 });
-  const calibrationRef = useRef<CalibratedColor | null>(null);
-  const pantsCalRef = useRef<GarmentProfile | null>(null);
-  const shoesCalRef = useRef<GarmentProfile | null>(null);
-  const scanTargetRef = useRef<GarmentKind>("shirt");
-  const oppColorRef = useRef<"red" | "blue">("blue");
   const myHPRef = useRef(HP_MAX);
   const oppHPRef = useRef(HP_MAX);
   const hostSimRef = useRef<MatchState>({ hh: HP_MAX, gh: HP_MAX, round: 1, wh: 0, wg: 0, phase: "countdown", countdownStart: 0, roundWinner: null, matchWinner: null, timerEnd: 0 });
@@ -377,7 +364,6 @@ export default function App() {
   const dmgIdRef = useRef(0);
   const bannerIdRef = useRef(0);
   const roundIdRef = useRef(0);
-  const samplesRef = useRef<HSV[]>([]);
   const pendingOnlineRef = useRef<{ action: "create" | "join"; code: string } | null>(null);
   const myReadyRef = useRef(false);
   const hostStartedRef = useRef(false);
@@ -394,8 +380,6 @@ export default function App() {
   // fusion + debug refs
   const handsRef = useRef<{ box: { xMin: number; yMin: number; xMax: number; yMax: number } }[]>([]);
   const segCacheRef = useRef<{ seg: SegResult; at: number } | null>(null);
-  const garmentBlobsRef = useRef<ColorBlob[]>([]);
-  const garmentNamesRef = useRef<string[]>([]);
   const roiDebugRef = useRef<{ roi: Roi; at: number } | null>(null);
   const pendingCropRef = useRef<Roi | null>(null);
   const prevLumaRef = useRef<Uint8Array | null>(null);
@@ -416,11 +400,6 @@ export default function App() {
   useEffect(() => { ammoRef.current = ammo; }, [ammo]);
   useEffect(() => { gunKindRef.current = gunKind; }, [gunKind]);
   useEffect(() => { zoomRef.current = zoom; }, [zoom]);
-  useEffect(() => { calibrationRef.current = calibration; }, [calibration]);
-  useEffect(() => { pantsCalRef.current = pantsCal; }, [pantsCal]);
-  useEffect(() => { shoesCalRef.current = shoesCal; }, [shoesCal]);
-  useEffect(() => { scanTargetRef.current = scanTarget; }, [scanTarget]);
-  useEffect(() => { oppColorRef.current = oppColor; }, [oppColor]);
   useEffect(() => { isHostRef.current = isHost; }, [isHost]);
   useEffect(() => { difficultyRef.current = difficulty; }, [difficulty]);
   useEffect(() => { robotsModeRef.current = robotsMode; }, [robotsMode]);
@@ -716,10 +695,6 @@ export default function App() {
         case "opp":
           setOppName(e.name);
           setOppColor(e.color);
-          if (!calibrationRef.current) {
-            const def = defaultProfile(e.color);
-            setCalibration(def);
-          }
           break;
         case "oppReady":
           setOppReady(e.ready);
@@ -831,17 +806,15 @@ export default function App() {
       later(() => setError(""), 2500);
       return;
     }
+    if (!enemySigRef.current) {
+      setError("पहले opponent को scan करो 📷");
+      later(() => setError(""), 2500);
+      return;
+    }
     audio.playClick();
     const v = !myReadyRef.current;
     setMyReady(v);
     netRef.current?.send({ t: "ready", ready: v });
-  }
-
-  function swapMyColor() {
-    const c = opposite(myColor);
-    setMyColor(c);
-    netRef.current?.setMyColor(c);
-    audio.playClick();
   }
 
   // ---- host authoritative match ----
@@ -920,7 +893,7 @@ export default function App() {
     if (!isHostRef.current) return;
     const s = hostSimRef.current;
     if (s.phase !== "playing") return;
-    const d = Math.min(80, Math.max(0, Math.round(dmg)));
+    const d = Math.min(160, Math.max(0, Math.round(dmg)));
     if (d <= 0) return;
     s.hh = Math.max(0, s.hh - d);
     broadcastState();
@@ -1071,7 +1044,7 @@ export default function App() {
 
   // ================= Enter game =================
   function resetAmmoLocal() {
-    magStateRef.current = { pistol: 12, rifle: 30, shotgun: 6 };
+    magStateRef.current = { pistol: 12, rifle: 30, shotgun: 6, sniper: 5 };
     const full = GUN_SPECS[gunKindRef.current].mag;
     ammoRef.current = full;
     setAmmo(full);
@@ -1089,6 +1062,8 @@ export default function App() {
     magStateRef.current[cur] = ammoRef.current; // पुरानी gun की गोलियाँ save
     gunKindRef.current = to;
     setGunKind(to);
+    zoomRef.current = 1;
+    setZoom(1);
     setSettings((s) => ({ ...s, lastGun: to }));
     ammoRef.current = magStateRef.current[to];
     setAmmo(ammoRef.current);
@@ -1114,7 +1089,6 @@ export default function App() {
     strangersRef.current = [];
     handsRef.current = [];
     segCacheRef.current = null;
-    garmentBlobsRef.current = [];
     roiDebugRef.current = null;
     pendingCropRef.current = null;
     lumaInitRef.current = false;
@@ -1206,13 +1180,12 @@ export default function App() {
     return best;
   }
 
-  function screenPosOfZone(t: TrackedTarget, z: Zone): { x: number; y: number } {
+  function screenPosOfZone(t: TrackedTarget, z: Zone, k: number): { x: number; y: number } {
     const d = dimsRef.current;
     const box = z === "head" ? t.z.head : t.z.chest;
     const nx = (box.xMin + box.xMax) / 2 + (Math.random() - 0.5) * 0.02;
     const ny = (box.yMin + box.yMax) / 2 + (Math.random() - 0.5) * 0.02;
     const p = t.kind === "robot" ? { x: nx * d.W, y: ny * d.H } : videoToScreen(nx, ny, d.W, d.H, d.vw, d.vh);
-    const k = zoomRef.current;
     const x = d.W / 2 + (p.x - d.W / 2) * k, y = d.H / 2 + (p.y - d.H / 2) * k;
     // HUD घूमा हो तो उसके coords में
     const r = rotRef.current;
@@ -1373,7 +1346,7 @@ export default function App() {
     magStateRef.current[gk] = ammoRef.current;
     setAmmo(ammoRef.current);
     try { gunRef.current?.fire(); } catch { /* ignore */ }
-    audio.playShot(gk);
+    audio.playShot(gk === "sniper" ? "shotgun" : gk);
     shakeRef.current = Math.min(14, shakeRef.current + spec.shake); // per-gun kick
     const st = statsRef.current;
     st.shots += 1;
@@ -1390,9 +1363,10 @@ export default function App() {
     if (head) st.heads += 1;
     setHitmark((k) => k + 1);
     if (head) audio.playHeadshot(); else audio.playHit();
-    const p = screenPosOfZone(target, zone);
+    const p = screenPosOfZone(target, zone, zoomRef.current);
+    const raw = screenPosOfZone(target, zone, 1);
     spawnDamageNum(dmg, head, p.x, p.y);
-    burstSparks(p.x, p.y, head);
+    burstSparks(raw.x, raw.y, head);
 
     if (modeRef.current === "single") {
       st.score += dmg + (head ? 15 : 0);
@@ -1507,10 +1481,8 @@ export default function App() {
     setMyReady(false);
     setOppReady(false);
     setNetStatus("idle");
-    setCalibration(null);
-    setPantsCal(null);
-    setShoesCal(null);
-    setScanTarget("shirt");
+    enemySigRef.current = null;
+    setEnemySig(null);
     setScanOpen(false);
     setBusy("");
     setError("");
@@ -1535,55 +1507,56 @@ export default function App() {
     } catch { /* dismissed */ }
   }
 
-  // ================= Calibration sampler (lobby scan overlay) =================
+  // ================= Auto enemy scanner =================
   useEffect(() => {
     if (!scanOpen || screen !== "lobby") return;
-    if (!colorCanvasRef.current) {
-      const c = document.createElement("canvas");
-      c.width = 160; c.height = 90;
-      colorCanvasRef.current = c;
-    }
+    const c = document.createElement("canvas");
+    const g = c.getContext("2d", { willReadFrequently: true });
+    const samples: Sig[] = [];
+    let done = false;
+    setScanPct(0);
     const iv = window.setInterval(() => {
       const v = scanVideoRef.current;
-      const c = colorCanvasRef.current;
-      if (!v || !c || v.readyState < 2 || v.videoWidth === 0) return;
-      const g = c.getContext("2d", { willReadFrequently: true });
-      if (!g) return;
-      g.drawImage(v, 0, 0, 160, 90);
-      let img;
-      try { img = g.getImageData(0, 0, 160, 90); } catch { return; }
-      const s = sampleCenter(img.data, 160, 90, 0.34, 0.4);
-      setLiveRgb(`rgb(${s.rgb.r},${s.rgb.g},${s.rgb.b})`);
-      setLiveHint(`${guessColorName(s.hsv.h, s.hsv.s)} • H ${Math.round(s.hsv.h)}° S ${Math.round(s.hsv.s * 100)}%`);
-      if (scanning) {
-        samplesRef.current.push(s.hsv);
-        setScanPct(Math.min(100, Math.round((samplesRef.current.length / 24) * 100)));
-        if (samplesRef.current.length >= 24) {
-          // multi-view: scan के दौरान सामने/पीछे/बगल घुमाओ → 3 hue centers
-          const g = calibrateGarment(scanTargetRef.current, samplesRef.current);
-          if (g) {
-            if (scanTargetRef.current === "shirt") setCalibration(g);
-            else if (scanTargetRef.current === "pants") setPantsCal(g);
-            else setShoesCal(g);
-            audio.playLock();
-            buzz(60);
-          } else {
-            audio.playEmpty();
-          }
-          setScanning(false);
+      if (!g || !v || v.readyState < 2 || !v.videoWidth || !poseEngine.ready || poseEngine.isBusy) return;
+      const k = 480 / Math.max(v.videoWidth, v.videoHeight);
+      c.width = Math.round(v.videoWidth * k);
+      c.height = Math.round(v.videoHeight * k);
+      g.drawImage(v, 0, 0, c.width, c.height);
+      const img = g.getImageData(0, 0, c.width, c.height);
+      const onResult = (res: DetectOut | null) => {
+        if (done || !res) return;
+        if (res.poses.length !== 1) {
+          setScanHint(res.poses.length ? "सिर्फ़ opponent को frame में रखो" : "Opponent पर कैमरा रखो");
+          return;
         }
+        const sig = res.poses[0].pts ? signatureOf(img, res.poses[0].pts) : null;
+        if (!sig) { setScanHint("थोड़ा पीछे जाओ — कंधे और कमर दिखें"); return; }
+        samples.push(sig);
+        setScanHint("स्कैन हो रहा है… opponent धीरे घूमे");
+        setScanPct(Math.round((samples.length / 15) * 100));
+        if (samples.length >= 15) {
+          done = true;
+          const avg = averageSig(samples);
+          enemySigRef.current = avg;
+          setEnemySig(avg);
+          setScanOpen(false);
+          audio.playLock();
+          buzz(60);
+        }
+      };
+      const ts = performance.now();
+      if (poseEngine.mode === "worker") {
+        createImageBitmap(c).then((bitmap) => {
+          const sent = poseEngine.requestDetect({ kind: "bitmap", bitmap, ts, tasks: { pose: true, hand: false, seg: false }, roi: null, rot: 0 }, onResult);
+          if (!sent) bitmap.close();
+        }, () => {});
+      } else {
+        poseEngine.requestDetect({ kind: "canvas", canvas: c, ts, rot: 0 }, onResult);
       }
-    }, 70);
-    return () => clearInterval(iv);
+    }, 200);
+    return () => { done = true; clearInterval(iv); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scanOpen, screen, scanning]);
-
-  function startScan() {
-    audio.init();
-    samplesRef.current = [];
-    setScanPct(0);
-    setScanning(true);
-  }
+  }, [scanOpen, screen]);
 
   // ================= GAME LOOPS =================
   useEffect(() => {
@@ -1825,14 +1798,6 @@ export default function App() {
           flowTotalRef.current.y += fl.dy;
         }
       }
-      // frame brightness → color matching adapt
-      let avgLuma = 120;
-      if (imgSmall && currLumaRef.current) {
-        let sum = 0;
-        const arr = currLumaRef.current;
-        for (let i = 0; i < arr.length; i += 4) sum += arr[i];
-        avgLuma = sum / Math.ceil(arr.length / 4);
-      }
       const motionIn = (box: ZoneBox): number =>
         imgSmall && lumaInitRef.current && prevLumaRef.current
           ? motionRatio(prevLumaRef.current, imgSmall.data, 80, 45, box, 26) : 0;
@@ -1892,46 +1857,26 @@ export default function App() {
         }
       } else {
         // ONLINE: garment colors (रोशनी के हिसाब से adjusted) + evidence rule
-        const profiles: CalibratedColor[] = [];
-        const names: string[] = [];
-        profiles.push(adaptProfileToLight(calibrationRef.current ?? defaultProfile(oppColorRef.current), avgLuma));
-        names.push("shirt");
-        if (pantsCalRef.current) { profiles.push(adaptProfileToLight(pantsCalRef.current, avgLuma)); names.push("pants"); }
-        if (shoesCalRef.current) { profiles.push(adaptProfileToLight(shoesCalRef.current, avgLuma)); names.push("shoes"); }
-        const doColorPass = detectSeqRef.current % 3 === 0;
-        if (doColorPass && imgSmall) {
-          garmentBlobsRef.current = findColorBlobs(imgSmall.data, 80, 45, profiles, 3, 8);
-          garmentNamesRef.current = names;
+        // ONLINE: scan किए हुए enemy से मिलान
+        const sig = enemySigRef.current;
+        let frame: ImageData | null = null;
+        const v = videoRef.current;
+        const cc = colorCanvasRef.current;
+        const cg = cc?.getContext("2d", { willReadFrequently: true });
+        if (sig && cc && cg && v && v.videoWidth) {
+          if (cc.width !== 320) { cc.width = 320; cc.height = 180; }
+          cg.drawImage(v, 0, 0, 320, 180);
+          frame = cg.getImageData(0, 0, 320, 180);
         }
-        const blobOverlap = (box: ZoneBox): boolean => {
-          const cx = (box.xMin + box.xMax) / 2;
-          const cy = (box.yMin + box.yMax) / 2;
-          for (const bl of garmentBlobsRef.current) {
-            if (cx >= bl.box.xMin && cx <= bl.box.xMax && cy >= bl.box.yMin && cy <= bl.box.yMax) return true;
-          }
-          return false;
-        };
         const matched: HitZones[] = [];
         const strangers: HitZones[] = [];
         const used = new Set<number>();
         for (const d of dets) {
           const m = tracker.matchFor(d, used);
-          const needColor = !isCrop && (doColorPass || !m); // crop पर cached color (frame नहीं है)
-          let ok: boolean;
-          if (needColor) {
-            ok = false;
-            if (imgSmall) {
-              for (const prof of profiles) {
-                if (detectColorInBox(imgSmall.data, 80, 45, d.chest, prof, 3).found) { ok = true; break; }
-                if (detectColorInBox(imgSmall.data, 80, 45, d.legL, prof, 3).found) { ok = true; break; }
-                if (detectColorInBox(imgSmall.data, 80, 45, d.legR, prof, 3).found) { ok = true; break; }
-              }
-              if (!ok && blobOverlap(d.full)) ok = true;
-            }
-            if (m) { m.colorOk = ok; m.colorAt = now; }
-          } else {
-            ok = m ? m.colorOk : false;
-          }
+          const cur = frame && d.pts ? signatureOf(frame, d.pts) : null;
+          // पहले से पहचाना enemy हो तो थोड़ी ढील; शरीर न दिखे तो पिछला नतीजा
+          const ok = cur && sig ? similarity(sig, cur) >= (m?.colorOk ? 0.5 : 0.6) : (m?.colorOk ?? false);
+          if (m) { m.colorOk = ok; m.colorAt = now; }
           if (ok) { matched.push(d); if (m) used.add(m.id); }
           else strangers.push(d);
         }
@@ -1955,15 +1900,6 @@ export default function App() {
           if (t.kind !== "human" || !t.visible || !t.alive) continue;
           const isPoseNow = matchIds.has(t.id);
           if (isPoseNow) t.evPose = true;
-          if (t.partial && (doColorPass || now - t.colorAt > 1500) && imgSmall) {
-            let pok = false;
-            for (const prof of profiles) {
-              if (detectColorInBox(imgSmall.data, 80, 45, t.z.full, prof, 3).found) { pok = true; break; }
-            }
-            if (!pok && blobOverlap(t.z.full)) pok = true;
-            t.colorOk = pok;
-            t.colorAt = now;
-          }
           const segR = segIn(t.z.full);
           const mo = motionIn(t.z.full);
           if (segR > 0.1) t.evSeg = true;
@@ -2031,7 +1967,8 @@ export default function App() {
           const ry = Math.min(0.55, Math.max(0, pcy - rh / 2));
           roi = { x: rx, y: ry, w: rw, h: rh };
         } else {
-          roi = { x: 0.25, y: 0.25, w: 0.5, h: 0.5 }; // crosshair zoom
+          const w = Math.max(0.2, Math.min(0.5, 1 / zoomRef.current)); // scope के अंदर वाला हिस्सा
+          roi = { x: (1 - w) / 2, y: (1 - w) / 2, w, h: w };
         }
         dCtx.drawImage(
           video,
@@ -2078,10 +2015,9 @@ export default function App() {
             }
             setDetectLabel(any ? "निशाना लगाओ — crosshair target पर लाओ" : "कोई इंसान नहीं — कैमरा घुमाओ");
           } else {
-            const cal = calibrationRef.current ?? defaultProfile(oppColorRef.current);
             setDetectLabel(
               strangersRef.current.length
-                ? `⛔ अजनबी — ${cal.name === "red" ? "लाल" : "नीली"} पट्टी वाला चाहिए`
+                ? "⛔ अजनबी — फायर नहीं"
                 : "Opponent खोज रहे हैं…"
             );
           }
@@ -2550,19 +2486,6 @@ export default function App() {
           g.fillText(`SEG:${domNames[bl.dom] ?? "?"}`, MX(b.xMin) + 2, MY(b.yMax) + 12);
         }
       }
-      // garment color blobs (per-garment color)
-      const gCols = ["#ff9a3d", "#c084fc", "#f472b6"];
-      const gNames = garmentNamesRef.current;
-      for (const bl of garmentBlobsRef.current) {
-        const b = bl.box;
-        const col = gCols[bl.garment % gCols.length];
-        g.strokeStyle = col;
-        g.lineWidth = 2;
-        g.strokeRect(MX(b.xMin), MY(b.yMin), MX(b.xMax) - MX(b.xMin), MY(b.yMax) - MY(b.yMin));
-        g.fillStyle = col;
-        g.font = "bold 10px sans-serif";
-        g.fillText(`🎨${gNames[bl.garment] ?? "c"}`, MX(b.xMin) + 2, MY(b.yMin) - 4);
-      }
       // crop/zoom search ROI (magenta)
       const rd = roiDebugRef.current;
       if (rd && nowDbg - rd.at < 1500) {
@@ -2728,9 +2651,6 @@ export default function App() {
   }, []);
 
   // ================= RENDER =================
-  const colorClash = oppName !== "" && myColor === oppColor;
-  const myColorName = myColor === "red" ? "🔴 लाल" : "🔵 नीली";
-  const oppColorName = oppColor === "red" ? "🔴 लाल" : "🔵 नीली";
 
   return (
     <div className="fixed inset-0 overflow-hidden bg-[#05070f] text-white">
@@ -2901,15 +2821,15 @@ export default function App() {
                 <b className="text-white">🌐 1v1 Online (P2P — कोई login नहीं)</b>
                 <ol className="mt-1 list-decimal pl-5 text-xs space-y-1">
                   <li>एक Create (4-digit code), दूसरा Join — सीधा phone-to-phone link</li>
-                  <li>अलग रंग की पट्टी (लाल/नीली) + opponent का रंग scan</li>
-                  <li>Damage <b>सिर्फ़ opponent के रंग</b> वाले human को — अजनबी safe</li>
+                  <li>Match से पहले दोनों एक-दूसरे को scan करें</li>
+                  <li>Damage <b>सिर्फ़ scan किए हुए opponent</b> को — अजनबी safe</li>
                   <li>Ready → 3-2-1 → <b>3 rounds</b> (पहले 2 जीतो) • 90s timer</li>
                   <li>Host दोनों का HP तय करता है — दोनों तरफ एक जैसा</li>
                   <li>Link टूटे → 15s auto-reconnect • Rematch button</li>
                 </ol>
               </div>
               <div className="rounded-xl bg-white/5 p-3 text-xs">
-                <b className="text-white">💡 Pro tips:</b> धूप/ट्यूबलाइट • चौड़ी (4-5") पट्टी • 3-8m दूरी • landscape + दोनों हाथ • Chrome/Safari latest।
+                <b className="text-white">💡 Pro tips:</b> धूप/ट्यूबलाइट • अलग-अलग रंग के कपड़े • 3-8m दूरी • landscape + दोनों हाथ • Chrome/Safari latest।
               </div>
             </div>
           </div>
@@ -2966,18 +2886,6 @@ export default function App() {
             <label className="mt-3 block text-xs font-bold text-white/60">1️⃣ तुम्हारा नाम</label>
             <input value={playerName} onChange={(e) => setPlayerName(e.target.value)} placeholder="जैसे: Arjun" maxLength={14}
               className="mt-1.5 mb-4 w-full rounded-xl border border-white/20 bg-white/5 px-4 py-3 text-lg font-bold outline-none placeholder:text-white/25 focus:border-emerald-400" />
-            <label className="text-xs font-bold text-white/60">2️⃣ तुम्हारी पट्टी का रंग</label>
-            <div className="mt-1.5 mb-4 grid grid-cols-2 gap-3">
-              <button onClick={() => { setMyColor("red"); audio.init(); audio.playClick(); }}
-                className={`rounded-xl border-2 p-3 font-extrabold ${myColor === "red" ? "border-rose-500 bg-rose-600/25 shadow-[0_0_16px_rgba(255,45,85,0.5)]" : "border-white/15 bg-white/5 opacity-60"}`}>
-                🔴 लाल पट्टी
-              </button>
-              <button onClick={() => { setMyColor("blue"); audio.init(); audio.playClick(); }}
-                className={`rounded-xl border-2 p-3 font-extrabold ${myColor === "blue" ? "border-sky-500 bg-blue-600/25 shadow-[0_0_16px_rgba(45,123,255,0.5)]" : "border-white/15 bg-white/5 opacity-60"}`}>
-                🔵 नीली पट्टी
-              </button>
-            </div>
-            <p className="-mt-2 mb-4 text-[11px] text-white/45">Opponent दूसरा रंग पहनेगा — match से पहले उसका रंग scan करोगे</p>
             <label className="text-xs font-bold text-white/60">3️⃣ Room <span className="font-normal">(code से सीधा P2P link — कोई server account नहीं)</span></label>
             <div className="mt-1.5 mb-3"><Btn color="green" className="w-full" onClick={prepareCreate}><Plus size={18} /> Create Room (Host)</Btn></div>
             <div className="flex gap-2">
@@ -3072,7 +2980,7 @@ export default function App() {
               <div className="rounded-xl border border-emerald-500/50 bg-emerald-500/10 p-3">
                 <div className="flex items-center gap-1.5 text-xs font-bold text-white/60"><User size={12} /> तुम {isHost ? "👑" : ""}</div>
                 <div className="mt-1 truncate font-extrabold">{playerName}</div>
-                <div className="text-xs">{myColorName} पट्टी</div>
+                
                 <div className={`mt-1.5 rounded-lg px-2 py-1 text-center text-xs font-bold ${myReady ? "bg-emerald-500/25 text-emerald-300" : "bg-white/10 text-white/50"}`}>
                   {myReady ? "✅ READY" : "⏳ Not ready"}
                 </div>
@@ -3082,7 +2990,7 @@ export default function App() {
                 {oppName ? (
                   <>
                     <div className="mt-1 truncate font-extrabold">{oppName}</div>
-                    <div className="text-xs">{oppColorName} पट्टी</div>
+                    
                     <div className={`mt-1.5 rounded-lg px-2 py-1 text-center text-xs font-bold ${oppReady ? "bg-emerald-500/25 text-emerald-300" : "bg-white/10 text-white/50"}`}>
                       {oppReady ? "✅ READY" : "⏳ Not ready"}
                     </div>
@@ -3093,30 +3001,11 @@ export default function App() {
               </div>
             </div>
 
-            {colorClash && (
-              <div className="mt-3 rounded-xl border border-amber-500/50 bg-amber-500/10 p-3 text-xs">
-                ⚠️ <b>दोनों ने {myColorName} चुना!</b> अलग-अलग रंग ज़रूरी है।
-                <Btn color="amber" className="mt-2 w-full !py-2.5" onClick={swapMyColor}><RefreshCw size={15} /> मेरा रंग बदलो ({opposite(myColor) === "red" ? "🔴 लाल" : "🔵 नीली"})</Btn>
-              </div>
-            )}
-
-            {/* scan opponent garments */}
             <div className="mt-3 rounded-xl border border-white/15 bg-white/5 p-3">
-              <div className="text-sm font-bold">🎨 Opponent कपड़े scan <span className="text-[11px] font-normal text-white/50">(पट्टी {oppColorName})</span></div>
-              <div className="mt-2 grid grid-cols-3 gap-2 text-center text-[11px] font-bold">
-                <div className={`rounded-lg p-2 ${calibration && calibration.samples > 0 ? "bg-emerald-500/20 text-emerald-300" : "bg-white/10 text-white/50"}`}>
-                  👕 शर्ट<br />{calibration && calibration.samples > 0 ? `✅ ${Math.round(calibration.quality * 100)}%` : "—"}
-                </div>
-                <div className={`rounded-lg p-2 ${pantsCal ? "bg-emerald-500/20 text-emerald-300" : "bg-white/10 text-white/50"}`}>
-                  👖 पैंट<br />{pantsCal ? `✅ ${Math.round(pantsCal.quality * 100)}%` : "—"}
-                </div>
-                <div className={`rounded-lg p-2 ${shoesCal ? "bg-emerald-500/20 text-emerald-300" : "bg-white/10 text-white/50"}`}>
-                  👟 जूते<br />{shoesCal ? `✅ ${Math.round(shoesCal.quality * 100)}%` : "—"}
-                </div>
-              </div>
-              <p className="mt-1.5 text-[11px] text-white/50">शर्ट ज़रूरी • पैंट-जूते optional (छुपे enemy की पहचान में मदद)</p>
-              <Btn color="blue" className="mt-2 w-full !py-2.5" disabled={!oppName} onClick={() => { setScanOpen(true); audio.playClick(); later(() => attachVideos(), 120); }}>
-                <ScanLine size={16} /> {calibration && calibration.samples > 0 ? "फिर से Scan" : "🔍 कपड़े Scan करो"}
+              <div className="text-sm font-bold">{enemySig ? "✅ Enemy scan हो गया" : "📷 Enemy को scan करो"}</div>
+              <p className="mt-1 text-[11px] text-white/50">कपड़े और चेहरे का रंग अपने आप पहचाना जाएगा</p>
+              <Btn color="blue" className="mt-2 w-full !py-2.5" disabled={!oppName} onClick={() => { setScanHint("Opponent पर कैमरा रखो"); setScanOpen(true); later(() => attachVideos(), 120); }}>
+                <ScanLine size={16} /> {enemySig ? "फिर से Scan" : "Scan करो"}
               </Btn>
             </div>
 
@@ -3133,59 +3022,10 @@ export default function App() {
           {scanOpen && (
             <div className="fixed inset-0 z-[90] bg-black">
               <video ref={scanVideoRef} playsInline muted autoPlay className="absolute inset-0 h-full w-full object-cover" />
-              <div className="absolute inset-0 hud-vignette" />
-              <div className="absolute left-1/2 top-1/2 h-44 w-52 -translate-x-1/2 -translate-y-1/2">
-                <div className="absolute inset-0 rounded-xl border-2 border-dashed border-emerald-400/80" />
-                <div className="scan-line absolute left-2 right-2 h-0.5 bg-emerald-400 shadow-[0_0_12px_rgba(34,255,136,1)]" />
-                <div className="absolute -top-7 left-0 right-0 text-center text-xs font-bold text-emerald-300">
-                  {scanTarget === "shirt" ? "👕 शर्ट/पट्टी" : scanTarget === "pants" ? "👖 पैंट" : "👟 जूते"} यहाँ लाओ
-                </div>
-              </div>
-              <div className="absolute left-0 right-0 top-0 bg-gradient-to-b from-black/85 to-transparent p-4">
-                <h2 className="text-lg font-black">Opponent कपड़े Scan</h2>
-                <p className="text-xs text-white/70">2–3m • scan के दौरान सामने → पीछे → बगल घुमाओ (multi-view)</p>
-                <div className="mt-2 grid grid-cols-3 gap-2">
-                  {(["shirt", "pants", "shoes"] as GarmentKind[]).map((gk) => (
-                    <button
-                      key={gk}
-                      disabled={scanning}
-                      onClick={() => { setScanTarget(gk); audio.playClick(); }}
-                      className={`rounded-lg px-2 py-2 text-xs font-extrabold ${scanTarget === gk ? "bg-emerald-500 text-black" : "bg-white/15 text-white/80"}`}
-                    >
-                      {gk === "shirt" ? "👕 शर्ट" : gk === "pants" ? "👖 पैंट" : "👟 जूते"}
-                      {(gk === "shirt" && calibration && calibration.samples > 0) || (gk === "pants" && pantsCal) || (gk === "shoes" && shoesCal) ? " ✓" : ""}
-                    </button>
-                  ))}
-                </div>
-              </div>
-              <div className="absolute bottom-0 left-0 right-0 bg-gradient-to-t from-black/90 to-transparent p-4">
-                <div className="mx-auto max-w-md">
-                  <div className="mb-2.5 flex items-center gap-3 rounded-xl border border-white/15 bg-black/60 p-2.5">
-                    <div className="h-10 w-10 shrink-0 rounded-lg border border-white/30" style={{ background: liveRgb }} />
-                    <div className="text-xs">
-                      <div className="font-bold text-white/90">{liveHint}</div>
-                      <div className="text-white/50">
-                        {(scanTarget === "shirt" ? calibration : scanTarget === "pants" ? pantsCal : shoesCal)?.samples
-                          ? `✅ Calibrated • quality ${Math.round(((scanTarget === "shirt" ? calibration : scanTarget === "pants" ? pantsCal : shoesCal)?.quality ?? 0) * 100)}%`
-                          : `Target: ${scanTarget === "shirt" ? `शर्ट ${oppColorName}` : scanTarget === "pants" ? "पैंट" : "जूते"}`}
-                      </div>
-                    </div>
-                  </div>
-                  {scanning && <div className="mb-2.5 h-2 overflow-hidden rounded-full bg-white/15"><div className="h-full bg-emerald-400" style={{ width: `${scanPct}%` }} /></div>}
-                  <div className="flex gap-2">
-                    <Btn color="ghost" onClick={() => { setScanOpen(false); setScanning(false); }}>← Back</Btn>
-                    <Btn color="green" className="flex-1" disabled={scanning} onClick={startScan}>
-                      <ScanLine size={18} /> {scanning ? `Scanning… ${scanPct}%` : `🔍 ${scanTarget === "shirt" ? "शर्ट" : scanTarget === "pants" ? "पैंट" : "जूते"} Scan`}
-                    </Btn>
-                    {calibration && (
-                      <Btn color="blue" onClick={() => { setScanOpen(false); setScanning(false); audio.playLock(); }}>Done ✓</Btn>
-                    )}
-                  </div>
-                  <button className="mt-2 w-full text-center text-xs text-white/50 underline"
-                    onClick={() => { setCalibration(defaultProfile(oppColor)); setScanOpen(false); audio.playClick(); }}>
-                    Skip — default {oppColorName} profile
-                  </button>
-                </div>
+              <div className="absolute bottom-0 left-0 right-0 bg-black/75 p-4 text-center">
+                <p className="text-sm font-bold">{scanHint}</p>
+                <div className="my-3 h-2 rounded-full bg-white/15"><div className="h-full rounded-full bg-emerald-400" style={{ width: `${scanPct}%` }} /></div>
+                <Btn color="ghost" className="mx-auto" onClick={() => setScanOpen(false)}>← Back</Btn>
               </div>
             </div>
           )}
@@ -3197,16 +3037,17 @@ export default function App() {
         <div className="relative h-full w-full overflow-hidden bg-black">
           {/* camera कभी नहीं घूमता; auto-rotate बंद हो तो सिर्फ़ gun + HUD घूमते हैं */}
           <div ref={stageRef} className="absolute inset-0 will-change-transform">
-            <div className={`zoom-smooth absolute inset-0 ${zoom === 2 ? "zoomed" : ""}`}>
+            <div className="absolute inset-0">
               <video ref={videoRef} playsInline muted autoPlay className="absolute inset-0 h-full w-full object-cover" />
               <canvas ref={overlayRef} className="absolute inset-0 h-full w-full" />
+              {zoom > 1 && <ScopeView zoom={zoom} video={videoRef} overlay={overlayRef} />}
             </div>
           </div>
           <div
             className={`rot-smooth absolute inset-0 ${displayRot !== 0 ? "force-rot" : ""}`}
             style={displayRot !== 0 ? ({ "--rot": `${displayRot}deg` } as React.CSSProperties) : undefined}
           >
-          <canvas ref={threeRef} className="absolute inset-0 h-full w-full" />
+          <canvas ref={threeRef} className={`absolute inset-0 h-full w-full ${zoom > 1 ? "invisible" : ""}`} />
           <div className="hud-vignette pointer-events-none absolute inset-0" />
 
           {flashRed > 0 && (
@@ -3235,7 +3076,7 @@ export default function App() {
             zoom={zoom}
             onGun={(g) => switchGun(g)}
             onAuto={() => { setSettings((s) => ({ ...s, autoFire: !s.autoFire })); audio.playClick(); }}
-            onZoom={() => { setZoom((z) => (z === 1 ? 2 : 1)); audio.playClick(); }}
+            onZoom={() => { const l = ZOOMS[gunKindRef.current]; const z = l[(l.indexOf(zoomRef.current) + 1) % l.length]; zoomRef.current = z; setZoom(z); audio.playClick(); }}
             onReload={startReload}
             onFire={(down) => { firingHeldRef.current = down; if (down) tryManualFire(performance.now()); }}
             onMenu={() => { firingHeldRef.current = false; setPaused(true); audio.playClick(); }}

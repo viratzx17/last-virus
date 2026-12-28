@@ -3,7 +3,7 @@
 export type Quality = "auto" | "high" | "medium" | "low";
 export type Difficulty = "easy" | "medium" | "hard";
 export type RobotsMode = "auto" | "on" | "off";
-export type GunKind = "pistol" | "rifle" | "shotgun";
+export type GunKind = "pistol" | "rifle" | "shotgun" | "sniper";
 
 export interface Settings {
   sensitivity: number; // 0.5 - 2.0 (aim assist radius multiplier)
@@ -45,7 +45,7 @@ export function loadSettings(): Settings {
       showFps: p.showFps !== false,
       showDebug: p.showDebug === true,
       autoFire: p.autoFire !== false,
-      lastGun: p.lastGun === "pistol" || p.lastGun === "shotgun" ? p.lastGun : "rifle",
+      lastGun: p.lastGun === "pistol" || p.lastGun === "shotgun" || p.lastGun === "sniper" ? p.lastGun : "rifle",
     };
   } catch {
     return { ...DEFAULT_SETTINGS };

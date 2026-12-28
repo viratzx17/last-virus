@@ -4,10 +4,12 @@ import type { GunKind } from "../lib/settings";
 
 export interface HudBar { name: string; hp: number; max: number; color: "green" | "red" | "blue" }
 
-const GUN_LABEL: Record<GunKind, string> = { rifle: "RIFLE", pistol: "PISTOL", shotgun: "SHOTGUN" };
+const GUN_LABEL: Record<GunKind, string> = { rifle: "RIFLE", pistol: "PISTOL", shotgun: "SHOTGUN", sniper: "SNIPER" };
 
 function GunIcon({ kind }: { kind: GunKind }) {
-  const d = kind === "rifle"
+  const d = kind === "sniper"
+    ? "M1 12h30v-2h8l8 2v7H36l-3-3h-6l-2 7h-4l1-7h-7l-3 3H4zM14 4h16v4h-3v3h-3V8h-4v3h-3V8h-3z"
+    : kind === "rifle"
     ? "M2 9h30l2-3h3v3h9v3H34l-2 2h-8l-2 8h-5l1-8h-4l-3 4H3l3-6H2z"
     : kind === "pistol"
       ? "M10 7h28v7H26l-2 3h-5l-3 8h-8l4-11h-2z"
@@ -75,7 +77,7 @@ export function GameHud(props: {
         <button className={`hud-btn hud-round ${props.auto ? "is-on" : ""}`} onClick={props.onAuto}>
           <span>AUTO<br />{props.auto ? "ON" : "OFF"}</span>
         </button>
-        <button className={`hud-btn hud-round ${props.zoom === 2 ? "is-on" : ""}`} onClick={props.onZoom}>
+        <button className={`hud-btn hud-round ${props.zoom > 1 ? "is-on" : ""}`} onClick={props.onZoom}>
           <span>ZOOM<br />{props.zoom}x</span>
         </button>
       </div>
@@ -93,7 +95,7 @@ export function GameHud(props: {
       </div>
 
       <div className="hud-guns">
-        {(["pistol", "rifle", "shotgun"] as GunKind[]).map((g) => (
+        {(["pistol", "rifle", "shotgun", "sniper"] as GunKind[]).map((g) => (
           <button key={g} className={`hud-btn hud-gun ${g === props.gun ? "is-on" : ""}`} onClick={() => props.onGun(g)} aria-label={GUN_LABEL[g]}>
             <GunIcon kind={g} />
           </button>

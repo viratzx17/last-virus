@@ -41,7 +41,7 @@ interface TracerItem {
   speed: number; t: number; dur: number;
   active: boolean;
 }
-const TRACER_RANGE: Record<GunKind, number> = { pistol: 9, rifle: 10, shotgun: 4.5 };
+const TRACER_RANGE: Record<GunKind, number> = { pistol: 9, rifle: 10, shotgun: 4.5, sniper: 14 };
 const TRACER_SPEED = 30;
 const TRACER_G = 3.5; // हल्का drop
 interface SmokeItem { sprite: THREE.Sprite; mat: THREE.SpriteMaterial; vel: THREE.Vector3; life: number; maxLife: number; active: boolean }
@@ -301,8 +301,9 @@ export class GunScene {
     const rifle = this.buildRifleBody(M);
     const pistol = this.buildPistolBody(M);
     const shotgun = this.buildShotgunBody(M);
-    this.variants = { rifle, pistol, shotgun };
-    for (const k of ["rifle", "pistol", "shotgun"] as GunKind[]) {
+    const sniper = this.buildSniperBody(M);
+    this.variants = { rifle, pistol, shotgun, sniper };
+    for (const k of ["rifle", "pistol", "shotgun", "sniper"] as GunKind[]) {
       this.variants[k].group.visible = k === this.current;
       this.gun.add(this.variants[k].group);
     }
@@ -406,6 +407,19 @@ export class GunScene {
   }
 
   // ============ PISTOL "VK-7 SPARK" (compact) ============
+  // rifle body + लंबी नली + बड़ा स्कोप
+  private buildSniperBody(M: ReturnType<GunScene["mats"]>): Variant {
+    const v = this.buildRifleBody(M);
+    const z = v.muzzle.position.z, y = v.muzzle.position.y;
+    v.group.add(this.cyl(0.013, 0.016, 0.3, M.steel, 0, y, z - 0.12));
+    v.group.add(this.cyl(0.022, 0.022, 0.06, M.darker, 0, y, z - 0.28));
+    v.group.add(this.cyl(0.028, 0.028, 0.26, M.darker, 0, 0.17, -0.1));
+    v.group.add(this.cyl(0.042, 0.03, 0.07, M.dark, 0, 0.17, -0.26));
+    v.group.add(this.cyl(0.03, 0.038, 0.05, M.dark, 0, 0.17, 0.05));
+    v.muzzle.position.z = z - 0.31;
+    return v;
+  }
+
   private buildPistolBody(M: ReturnType<GunScene["mats"]>): Variant {
     const g = new THREE.Group();
     const { dark, darker, accent, gripMat, steel, glowCyan, skinGuard } = M;
