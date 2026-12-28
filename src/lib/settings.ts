@@ -17,7 +17,7 @@ export interface Settings {
   lastGun: GunKind; // आखिरी चुनी gun याद रहे
 }
 
-const KEY = "ar_tag_settings_v2";
+const KEY = "ar_tag_settings_v3";
 
 export const DEFAULT_SETTINGS: Settings = {
   sensitivity: 1,

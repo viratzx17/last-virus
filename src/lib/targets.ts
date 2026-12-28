@@ -78,6 +78,9 @@ function smoothZones(prev: HitZones, next: HitZones, t: number): HitZones {
     headCX: lerp(prev.headCX, next.headCX, t),
     headCY: lerp(prev.headCY, next.headCY, t),
     visibility: next.visibility,
+    pts: next.pts && prev.pts
+      ? next.pts.map((v, i) => (i % 3 === 2 ? v : lerp(prev.pts![i], v, t)))
+      : next.pts,
   };
 }
 
@@ -211,7 +214,8 @@ export class TargetTracker {
       }
     }
     for (const t of this.list) {
-      if (t.kind === "human" && !matched.has(t.id)) {
+      // एक-आध frame miss पर target गायब न हो (flicker नहीं)
+      if (t.kind === "human" && !matched.has(t.id) && (t.partial || now - t.lastSeen > 350)) {
         if (t.visible && !t.partial) t.lostAt = now; // pose अभी खोया
         t.visible = false;
         t.vx *= 0.9;
@@ -249,6 +253,8 @@ export class TargetTracker {
         const dist = Math.sqrt(dx * dx + dy * dy);
         if (dist < bestD) { bestD = dist; best = t; }
       }
+      // अभी-अभी पूरा शरीर दिखा हो तो उसे छोटे टुकड़े से मत बदलो
+      if (best && !best.partial && now - best.lastSeen < 350) continue;
       const z = zonesForPartial(it.box, it.kind, it.dom);
       if (best) {
         best.z = smoothZones(best.z, z, 0.45);

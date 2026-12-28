@@ -25,9 +25,10 @@ const _v2 = new THREE.Vector3();
 const _dir = new THREE.Vector3();
 const _zAxis = new THREE.Vector3(0, 0, 1);
 
-const PRESET: Record<GunDisplay, { x: number; y: number; z: number; rx: number; ry: number; rz: number; s: number }> = {
-  portrait: { x: 0.22, y: -0.3, z: -0.72, rx: -0.02, ry: -0.06, rz: 0.015, s: 1.0 },
-  landscape: { x: 0.27, y: -0.335, z: -0.8, rx: -0.035, ry: -0.11, rz: 0.02, s: 1.07 },
+// rx/ry = gun का झुकाव; ry + = नली crosshair की ओर
+const PRESET: Record<GunDisplay, { side: number; y: number; z: number; rx: number; ry: number; rz: number; s: number }> = {
+  portrait: { side: 0.42, y: -0.35, z: -0.78, rx: 0.0, ry: 0.07, rz: 0.015, s: 0.84 },
+  landscape: { side: 0.36, y: -0.36, z: -0.86, rx: 0.02, ry: 0.17, rz: 0.03, s: 1.28 },
 };
 
 interface ShellItem { mesh: THREE.Mesh; vel: THREE.Vector3; rot: THREE.Vector3; life: number; active: boolean }
@@ -85,14 +86,14 @@ function makeFlashTexture(): THREE.Texture {
   for (let i = 0; i < 6; i++) {
     g.rotate(Math.PI / 3);
     g.beginPath();
-    g.moveTo(0, -6);
-    g.lineTo(58, 0);
-    g.lineTo(0, 6);
+    g.moveTo(0, -4);
+    g.lineTo(i % 2 ? 38 : 60, 0);
+    g.lineTo(0, 4);
     g.closePath();
     g.fill();
   }
   g.beginPath();
-  g.arc(0, 0, 22, 0, Math.PI * 2);
+  g.arc(0, 0, 9, 0, Math.PI * 2);
   g.fill();
   return new THREE.CanvasTexture(c);
 }
@@ -153,12 +154,7 @@ export class GunScene {
   private time = 0;
   private bobPhase = 0;
   private raiseT = 0;
-  private lastGyroX = 0;
-  private lastGyroY = 0;
   private displayBlend = 0;
-  private displayTarget = 0;
-  private forceW = 0;
-  private forceH = 0;
   private lhCur = { x: -0.01, y: -0.12, z: -0.28, rx: -0.2 };
 
   constructor(canvas: HTMLCanvasElement, opts?: GunOpts) {
@@ -217,8 +213,10 @@ export class GunScene {
     this.resize();
   }
 
-  setDisplayMode(m: GunDisplay) {
-    this.displayTarget = m === "landscape" ? 1 : 0;
+  /** वज़न जैसा sway: phone के घुमाव (radians) से। */
+  addSway(dx: number, dy: number) {
+    this.targetSwayX = Math.max(-0.09, Math.min(0.09, this.targetSwayX + dx));
+    this.targetSwayY = Math.max(-0.07, Math.min(0.07, this.targetSwayY + dy));
   }
 
   setRecoilMul(m: number) {
@@ -394,7 +392,7 @@ export class GunScene {
       group: g, muzzle, action: bolt, actionBase: 0.14, actionKind: "bolt",
       mag, magBaseY: -0.11,
       leftHand: { x: -0.01, y: -0.12, z: -0.28, rx: -0.2 },
-      flash: 0.32,
+      flash: 0.22,
     };
   }
 
@@ -447,7 +445,7 @@ export class GunScene {
       group: g, muzzle, action: slide, actionBase: -0.1, actionKind: "slide",
       mag, magBaseY: -0.13,
       leftHand: { x: 0.02, y: -0.175, z: 0.1, rx: -0.05 },
-      flash: 0.26,
+      flash: 0.17,
     };
   }
 
@@ -503,7 +501,7 @@ export class GunScene {
       group: g, muzzle, action: pump, actionBase: -0.28, actionKind: "pump",
       mag, magBaseY: -0.045,
       leftHand: { x: -0.01, y: -0.115, z: -0.3, rx: -0.2 },
-      flash: 0.5,
+      flash: 0.34,
     };
   }
 
@@ -566,8 +564,8 @@ export class GunScene {
       this.scene.add(mesh);
       this.shells.push({ mesh, vel: new THREE.Vector3(), rot: new THREE.Vector3(), life: 0, active: false });
     }
-    const tracerGeo = new THREE.CylinderGeometry(0.006, 0.011, 1.6, this.seg(6, 4), 1, true);
-    tracerGeo.translate(0, -0.8, 0);
+    const tracerGeo = new THREE.CylinderGeometry(0.003, 0.006, 1.2, this.seg(6, 4), 1, true);
+    tracerGeo.translate(0, -0.6, 0);
     tracerGeo.rotateX(-Math.PI / 2);
     for (let i = 0; i < TRACER_POOL; i++) {
       const mat = new THREE.MeshBasicMaterial({
@@ -588,19 +586,6 @@ export class GunScene {
     }
   }
 
-  setGyro(x: number, y: number) {
-    let dx = (x - this.lastGyroX) * 2.2;
-    let dy = (y - this.lastGyroY) * 2.2;
-    if (dx > 0.1) dx = 0.1; else if (dx < -0.1) dx = -0.1;
-    if (dy > 0.1) dy = 0.1; else if (dy < -0.1) dy = -0.1;
-    this.targetSwayX += dx;
-    this.targetSwayY += dy;
-    if (this.targetSwayX > 0.09) this.targetSwayX = 0.09; else if (this.targetSwayX < -0.09) this.targetSwayX = -0.09;
-    if (this.targetSwayY > 0.07) this.targetSwayY = 0.07; else if (this.targetSwayY < -0.07) this.targetSwayY = -0.07;
-    this.lastGyroX = x;
-    this.lastGyroY = y;
-  }
-
   setAim(nx: number, ny: number) {
     this.targetAimX = nx > 1 ? 1 : nx < -1 ? -1 : nx;
     this.targetAimY = ny > 1 ? 1 : ny < -1 ? -1 : ny;
@@ -609,7 +594,7 @@ export class GunScene {
   fire() {
     if (!this.variants) return;
     const heatKick = (1 + this.heat * 0.9) * this.recoilMul;
-    this.recoilVel += 3.4 * heatKick;
+    this.recoilVel += 4.6 * heatKick;
     this.recoilYawVel += (Math.random() - 0.5) * 1.4 * heatKick;
     this.rollVel += ((Math.random() - 0.5) * 2.2 + 0.25) * this.recoilMul;
     this.heat = Math.min(1, this.heat + 0.14);
@@ -619,7 +604,7 @@ export class GunScene {
     this.syncFlashPos();
     this.muzzleFlash.material.rotation = Math.random() * Math.PI * 2;
     const base = this.variants[this.current].flash;
-    const s = base + Math.random() * 0.12;
+    const s = base + Math.random() * 0.06;
     this.muzzleFlash.scale.set(s, s, 1);
     this.spawnTracer();
     this.spawnShell();
@@ -646,7 +631,7 @@ export class GunScene {
       const tr = this.tracers[this.tracerCursor];
       if (tr.active) continue;
       this.muzzleWorld(_v1);
-      _dir.set((Math.random() - 0.5) * 0.03, (Math.random() - 0.5) * 0.03 + 0.045, -1).normalize();
+      _dir.set((Math.random() - 0.5) * 0.12, (Math.random() - 0.5) * 0.12 + 0.2, -10).sub(_v1).normalize();
       _v2.copy(_dir).multiplyScalar(-1);
       tr.sx = _v1.x; tr.sy = _v1.y; tr.sz = _v1.z;
       tr.dx = _dir.x; tr.dy = _dir.y; tr.dz = _dir.z;
@@ -687,10 +672,10 @@ export class GunScene {
       if (sm.active) continue;
       this.muzzleWorld(_v1);
       sm.sprite.position.copy(_v1);
-      const s = 0.12 + Math.random() * 0.1;
+      const s = 0.07 + Math.random() * 0.05;
       sm.sprite.scale.set(s, s, 1);
       sm.vel.set((Math.random() - 0.5) * 0.2, 0.35 + Math.random() * 0.25, 0.15);
-      sm.mat.opacity = 0.5;
+      sm.mat.opacity = 0.18;
       sm.sprite.visible = true;
       sm.life = 0.9;
       sm.maxLife = 0.9;
@@ -715,10 +700,13 @@ export class GunScene {
     this.actionT = Math.max(0, this.actionT - dt * 3.5);
 
     // recoil springs: pitch + yaw + roll
-    const stiffness = 90;
-    const damping = 11;
-    this.recoilVel += (-stiffness * this.recoil - damping * this.recoilVel) * dt;
-    this.recoil += this.recoilVel * dt;
+    const stiffness = 130;
+    const damping = 15;
+    for (let left = dt; left > 0; left -= 1 / 120) {
+      const h = Math.min(left, 1 / 120);
+      this.recoilVel += (-stiffness * this.recoil - damping * this.recoilVel) * h;
+      this.recoil += this.recoilVel * h;
+    }
     if (this.recoil < -0.15) this.recoil = -0.15; else if (this.recoil > 1.3) this.recoil = 1.3;
     this.recoilYawVel += (-stiffness * this.recoilYaw - damping * this.recoilYawVel) * dt;
     this.recoilYaw += this.recoilYawVel * dt;
@@ -752,11 +740,15 @@ export class GunScene {
     const breathe2 = Math.cos(this.time * 0.9) * 0.003;
 
     // display preset blend
-    this.displayBlend += (this.displayTarget - this.displayBlend) * Math.min(1, dt * 4);
+    const target = this.camera.aspect > 1 ? 1 : 0;
+    this.displayBlend += (target - this.displayBlend) * Math.min(1, dt * 6);
     const b = this.displayBlend;
     const P = PRESET.portrait;
     const L = PRESET.landscape;
-    const px = P.x + (L.x - P.x) * b;
+    const pz0 = P.z + (L.z - P.z) * b;
+    // screen की चौड़ाई के हिसाब से दाईं ओर (हर phone पर)
+    const halfW = Math.tan((this.camera.fov * Math.PI) / 360) * -pz0 * this.camera.aspect;
+    const px = halfW * (P.side + (L.side - P.side) * b);
     const py = P.y + (L.y - P.y) * b;
     const pz = P.z + (L.z - P.z) * b;
     const prx = P.rx + (L.rx - P.rx) * b;
@@ -906,24 +898,17 @@ export class GunScene {
       const k = 1 - sm.life / sm.maxLife;
       const p = sm.sprite.position;
       p.x += sm.vel.x * dt; p.y += sm.vel.y * dt; p.z += sm.vel.z * dt;
-      const s = 0.14 + k * 0.3;
+      const s = 0.08 + k * 0.16;
       sm.sprite.scale.set(s, s, 1);
-      sm.mat.opacity = 0.45 * (sm.life / sm.maxLife);
+      sm.mat.opacity = 0.18 * (sm.life / sm.maxLife);
     }
 
     this.renderer.render(this.scene, this.camera);
   }
 
-  resize(forceW = 0, forceH = 0) {
-    if (forceW > 0 && forceH > 0) {
-      this.forceW = forceW;
-      this.forceH = forceH;
-    } else {
-      this.forceW = 0;
-      this.forceH = 0;
-    }
-    const w = this.forceW || this.canvas.clientWidth || window.innerWidth;
-    const h = this.forceH || this.canvas.clientHeight || window.innerHeight;
+  resize() {
+    const w = this.canvas.clientWidth || window.innerWidth;
+    const h = this.canvas.clientHeight || window.innerHeight;
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / Math.max(1, h);
     this.camera.updateProjectionMatrix();

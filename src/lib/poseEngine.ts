@@ -38,6 +38,7 @@ export interface HitZones {
   chestCX: number; chestCY: number;
   headCX: number; headCY: number;
   visibility: number;
+  pts?: number[]; // 33 landmarks flat [x,y,vis] — सटीक hit test के लिए
 }
 
 export const NO_ZONES: HitZones = {
@@ -115,6 +116,13 @@ export function zonesFromArray(lm: number[][]): HitZones | null {
     if ((lm[i][2] ?? 1) > 0.2) confident.push({ x: lm[i][0], y: lm[i][1] });
   }
   if (confident.length < 6) return null;
+  // सिर्फ़ इंसान: कम से कम 5 landmarks साफ़ दिखें और चेहरा/कंधे/कूल्हे में से कुछ हो
+  let strong = 0;
+  for (let i = 0; i < lm.length; i++) if ((lm[i][2] ?? 1) > 0.55) strong++;
+  const core = [0, 7, 8, 11, 12, 23, 24].some((i) => lm[i] && (lm[i][2] ?? 1) > 0.55);
+  if (strong < 5 || !core) return null;
+  const pts: number[] = [];
+  for (let i = 0; i < 33; i++) pts.push(lm[i]?.[0] ?? 0, lm[i]?.[1] ?? 0, lm[i]?.[2] ?? (lm[i] ? 1 : 0));
   const at = (idxs: number[]): Pt[] => {
     const out: Pt[] = [];
     for (const i of idxs) {
@@ -139,7 +147,7 @@ export function zonesFromArray(lm: number[][]): HitZones | null {
     centerX: (full.xMin + full.xMax) / 2, centerY: (full.yMin + full.yMax) / 2,
     chestCX: (chest.xMin + chest.xMax) / 2, chestCY: (chest.yMin + chest.yMax) / 2,
     headCX: (head.xMin + head.xMax) / 2, headCY: (head.yMin + head.yMax) / 2,
-    visibility,
+    visibility, pts,
   };
 }
 
@@ -163,13 +171,15 @@ let pose = null, hand = null, seg = null;
 let delegate = "GPU";
 const COLS = ${SEG_GRID_COLS}, ROWS = ${SEG_GRID_ROWS};
 function isHuman(c) { return c === 1 || c === 2 || c === 3 || c === 4; }
+// MediaPipe हर model के लिए ModuleFactory दोबारा माँगता है; cached import पर खुद set करो
+self.import = async (u) => { const mod = await import(u); self.ModuleFactory = mod.default; };
 async function makePose(vision, del) {
   return await PoseLandmarker.createFromOptions(vision, {
     baseOptions: { modelAssetPath: "${POSE_URL}", delegate: del },
     runningMode: "VIDEO",
     numPoses: 2,
-    minPoseDetectionConfidence: 0.5,
-    minPosePresenceConfidence: 0.5,
+    minPoseDetectionConfidence: 0.55,
+    minPosePresenceConfidence: 0.55,
     minTrackingConfidence: 0.5,
   });
 }
@@ -197,7 +207,7 @@ onmessage = async (e) => {
   if (m.type === "init") {
     try {
       postMessage({ type: "progress", p: 0.08 });
-      const vision = await FilesetResolver.forVisionTasks("${WASM_URL}");
+      const vision = await FilesetResolver.forVisionTasks("${WASM_URL}", true);
       const dels = ["GPU", "CPU"];
       postMessage({ type: "progress", p: 0.3 });
       for (const del of dels) {
@@ -341,8 +351,31 @@ export interface DetectOut {
 }
 
 type DetectJob =
-  | { kind: "bitmap"; bitmap: ImageBitmap; ts: number; tasks: DetectTasks; roi: Roi | null }
-  | { kind: "canvas"; canvas: HTMLCanvasElement; ts: number };
+  | { kind: "bitmap"; bitmap: ImageBitmap; ts: number; tasks: DetectTasks; roi: Roi | null; rot: number }
+  | { kind: "canvas"; canvas: HTMLCanvasElement; ts: number; rot: number };
+
+/** घुमाए गए (सीधे) frame के coords → असली frame के coords। */
+function unrotate(u: number, v: number, rot: number): [number, number] {
+  return rot === 90 ? [1 - v, u] : rot === -90 ? [v, 1 - u] : [u, v];
+}
+
+function unrotateSeg(seg: SegResult, rot: number): SegResult {
+  const C = seg.cols, R = seg.rows;
+  const grid = new Uint8Array(C * R);
+  for (let j = 0; j < C; j++) {
+    for (let i = 0; i < R; i++) {
+      const u = rot === 90 ? j : C - 1 - j;
+      const v = rot === 90 ? R - 1 - i : i;
+      grid[j * R + i] = seg.grid[v * C + u];
+    }
+  }
+  const blobs = seg.blobs.map((b) => {
+    const [ax, ay] = unrotate(b.box.xMin, b.box.yMin, rot);
+    const [bx, by] = unrotate(b.box.xMax, b.box.yMax, rot);
+    return { ...b, box: { xMin: Math.min(ax, bx), yMin: Math.min(ay, by), xMax: Math.max(ax, bx), yMax: Math.max(ay, by) } };
+  });
+  return { cols: R, rows: C, grid, blobs };
+}
 
 class PoseEngine {
   mode: "worker" | "main" | "none" = "none";
@@ -355,6 +388,7 @@ class PoseEngine {
   private landmarker: PoseLandmarker | null = null;
   private busy = false;
   private reqId = 0;
+  private pendingRot = 0;
   private pendingCb: ((r: DetectOut | null) => void) | null = null;
   private initPromise: Promise<"worker" | "main"> | null = null;
 
@@ -480,27 +514,24 @@ class PoseEngine {
     }
     this.lastDetectMs = m.ms;
     const roi = m.roi || null;
-    // crop/zoom search: crop-space coords → full-frame coords (in place, no alloc)
-    if (roi) {
-      for (const p of m.poses || []) {
-        for (let i = 0; i < p.length; i++) {
-          p[i][0] = roi.x + p[i][0] * roi.w;
-          p[i][1] = roi.y + p[i][1] * roi.h;
-        }
-      }
-      for (const h of m.hands || []) {
-        for (let i = 0; i < h.length; i++) {
-          h[i][0] = roi.x + h[i][0] * roi.w;
-          h[i][1] = roi.y + h[i][1] * roi.h;
-        }
-      }
+    const rot = this.pendingRot;
+    // rotation हटाओ, फिर crop-space → full-frame (in place)
+    const fix = (pt: number[]) => {
+      let [x, y] = unrotate(pt[0], pt[1], rot);
+      if (roi) { x = roi.x + x * roi.w; y = roi.y + y * roi.h; }
+      pt[0] = x; pt[1] = y;
+    };
+    if (rot || roi) {
+      for (const p of m.poses || []) p.forEach(fix);
+      for (const h of m.hands || []) h.forEach(fix);
     }
+    const seg = m.seg && rot ? unrotateSeg(m.seg, rot) : m.seg;
     const zones: HitZones[] = [];
     for (const p of m.poses || []) {
       const z = zonesFromArray(p);
       if (z) zones.push(z);
     }
-    cb({ id: m.id, poses: zones, hands: m.hands || [], seg: m.seg || null, ms: m.ms, ts: m.ts, roi });
+    cb({ id: m.id, poses: zones, hands: m.hands || [], seg: seg || null, ms: m.ms, ts: m.ts, roi });
   }
 
   /**
@@ -513,6 +544,7 @@ class PoseEngine {
       this.busy = true;
       this.busySince = performance.now();
       this.pendingCb = cb;
+      this.pendingRot = job.rot;
       this.reqId += 1;
       try {
         this.worker.postMessage(
@@ -542,7 +574,8 @@ class PoseEngine {
           const plain: number[][] = new Array(arr.length);
           for (let j = 0; j < arr.length; j++) {
             const p = arr[j] as { x: number; y: number; visibility?: number };
-            plain[j] = [p.x, p.y, p.visibility === undefined ? 1 : p.visibility];
+            const [ux, uy] = unrotate(p.x, p.y, job.rot);
+            plain[j] = [ux, uy, p.visibility === undefined ? 1 : p.visibility];
           }
           const z = zonesFromArray(plain);
           if (z) zones.push(z);

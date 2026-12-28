@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  Crosshair, Camera, RotateCcw, Wifi, WifiOff, Heart, Zap, Users, Plus, LogIn,
+  Crosshair, Camera, RotateCcw, Wifi, WifiOff, Zap, Users, Plus, LogIn,
   RefreshCw, Settings as SettingsIcon, HelpCircle, X, Copy, Share2, Check, ScanLine,
-  Trophy, Skull, Activity, ChevronRight, Volume2, VolumeX, Target, Shield, Timer,
-  Sparkles, Play, Pause, User, Globe, Bot, Vibrate, ArrowLeft, Info, Medal, Swords,
+  Trophy, Skull, Activity, ChevronRight, Volume2, VolumeX, Target, Shield,
+  Sparkles, Play, User, Globe, Vibrate, ArrowLeft, Info, Medal, Swords,
 } from "lucide-react";
 import { audio } from "./lib/audioEngine";
 import {
@@ -20,11 +20,14 @@ import {
   loadSettings, saveSettings, getBest, setBest, safetyAcked, ackSafety,
   type Settings, type Difficulty, type RobotsMode, type GunKind,
 } from "./lib/settings";
+import { hitTest } from "./lib/hitTest";
+import { updatePose, hasPose, toWorld, toScreen } from "./lib/motion";
+import { GameHud } from "./components/GameHud";
 
 // ================= Constants =================
 const HP_MAX = 200;
 const RELOAD_MS = 2000;
-const LOCK_MS = 300;
+const LOCK_MS = 100;
 const ROUND_TIME_S = 90;
 const WINS_NEEDED = 2;
 const SWITCH_MS = 600;
@@ -110,23 +113,6 @@ function Btn(props: {
   );
 }
 
-function HpBar(props: { hp: number; max: number; color: "red" | "blue" | "green"; label: string; right?: boolean }) {
-  const pct = Math.max(0, (props.hp / props.max) * 100);
-  const bar = props.color === "red" ? "from-rose-500 to-red-400" : props.color === "blue" ? "from-blue-500 to-sky-400" : "from-emerald-500 to-lime-400";
-  return (
-    <div className={`flex-1 min-w-0 ${props.right ? "text-right" : ""}`}>
-      <div className="flex items-center gap-1.5 mb-1 text-[11px] font-bold tracking-wide text-white/90">
-        <Heart size={12} className={props.color === "red" ? "text-rose-400" : props.color === "blue" ? "text-sky-400" : "text-emerald-400"} />
-        <span className="truncate">{props.label}</span>
-        <span className="ml-auto font-mono">{Math.max(0, Math.round(props.hp))}</span>
-      </div>
-      <div className={`h-3 rounded-full bg-black/60 border border-white/20 overflow-hidden ${props.right ? "rotate-180" : ""}`}>
-        <div className={`h-full rounded-full bg-gradient-to-r ${bar} transition-all duration-200`} style={{ width: `${pct}%` }} />
-      </div>
-    </div>
-  );
-}
-
 function Modal(props: { title: string; onClose?: () => void; children: React.ReactNode; wide?: boolean }) {
   return (
     <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm" onClick={props.onClose}>
@@ -152,37 +138,10 @@ function Toggle(props: { on: boolean; onClick: () => void }) {
 interface Spark { x: number; y: number; vx: number; vy: number; life: number; maxLife: number; color: string; sprite: number }
 interface EnemyShot { x1: number; y1: number; x2: number; y2: number; life: number; maxLife: number }
 
-// गोल, soft spark sprites (एक बार canvas से — कोई plane किनारा नहीं, कोई alloc नहीं)
-let sparkSprites: HTMLCanvasElement[] | null = null;
-function getSparkSprites(): HTMLCanvasElement[] {
-  if (sparkSprites) return sparkSprites;
-  const mk = (inner: string, outer: string): HTMLCanvasElement => {
-    const c = document.createElement("canvas");
-    c.width = 32;
-    c.height = 32;
-    const g = c.getContext("2d")!;
-    const grad = g.createRadialGradient(16, 16, 1, 16, 16, 15);
-    grad.addColorStop(0, inner);
-    grad.addColorStop(0.4, outer);
-    grad.addColorStop(1, "rgba(0,0,0,0)");
-    g.fillStyle = grad;
-    g.fillRect(0, 0, 32, 32);
-    return c;
-  };
-  sparkSprites = [
-    mk("rgba(255,255,255,1)", "rgba(255,247,200,0.55)"),
-    mk("rgba(255,242,170,1)", "rgba(255,165,55,0.55)"),
-    mk("rgba(225,255,255,1)", "rgba(125,249,255,0.55)"),
-    mk("rgba(220,215,205,1)", "rgba(160,150,135,0.55)"), // debris हल्का
-    mk("rgba(120,110,100,1)", "rgba(70,65,60,0.55)"), // debris गहरा
-  ];
-  return sparkSprites;
-}
-
 // Bullet holes (world-anchored decals, pool 30, 20s fade) + dust puffs
 interface Hole {
   x0: number; y0: number; // creation px (overlay coords)
-  a0: number; b0: number; // gyro angles at creation
+  dir: ReturnType<typeof toWorld> | null; // दुनिया में दिशा
   fx0: number; fy0: number; // flow totals at creation
   born: number; size: number; rot: number; active: boolean;
 }
@@ -223,13 +182,6 @@ function getDustSprite(): HTMLCanvasElement {
   g.fillRect(0, 0, 48, 48);
   dustSprite = c;
   return c;
-}
-
-function wrapDelta(a: number, b: number): number {
-  let d = (a - b) % 360;
-  if (d > 180) d -= 360;
-  if (d < -180) d += 360;
-  return d;
 }
 
 /** Sparse block-matching optical flow (80x45 luma) — global shift px। */
@@ -275,7 +227,7 @@ export default function App() {
 
   // ---- single setup ----
   const [difficulty, setDifficulty] = useState<Difficulty>("medium");
-  const [robotsMode, setRobotsMode] = useState<RobotsMode>("auto");
+  const [robotsMode, setRobotsMode] = useState<RobotsMode>("off");
 
   // ---- online setup ----
   const [playerName, setPlayerName] = useState(() => {
@@ -306,7 +258,6 @@ export default function App() {
   const [scanTarget, setScanTarget] = useState<GarmentKind>("shirt");
   const [scanning, setScanning] = useState(false);
   const [displayRot, setDisplayRot] = useState<DisplayRot>(0);
-  const [landscapeLayout, setLandscapeLayout] = useState(false);
   const [scanPct, setScanPct] = useState(0);
   const [liveHint, setLiveHint] = useState("कैमरा opponent की पट्टी की ओर करें");
   const [liveRgb, setLiveRgb] = useState("rgb(80,80,80)");
@@ -342,7 +293,7 @@ export default function App() {
   const [flashRed, setFlashRed] = useState(0);
   const [banner, setBanner] = useState<{ id: number; text: string }>({ id: 0, text: "" });
   const [qualityToast, setQualityToast] = useState("");
-  const [effQuality, setEffQuality] = useState<GunQuality>("high");
+  const [, setEffQuality] = useState<GunQuality>("high");
   const [over, setOver] = useState<{
     win: boolean; title: string; sub: string;
     score: number; acc: number; heads: number; kills: number; shots: number;
@@ -383,10 +334,9 @@ export default function App() {
   const holeCursorRef = useRef(0);
   const dustRef = useRef<Dust[]>([]);
   const dustCursorRef = useRef(0);
-  // world anchoring: gyro angles + optical flow totals + sign calibration
-  const orientAnglesRef = useRef<{ alpha: number | null; beta: number | null }>({ alpha: null, beta: null });
   const flowTotalRef = useRef({ x: 0, y: 0 });
-  const gyroCalRef = useRef({ sx: -1, sy: 1, fx: 0, fa: 0, fy: 0, fb: 0, n: 0, badX: 0, badY: 0, la: 0, lb: 0, has: false });
+  const rotRef = useRef<DisplayRot>(0);
+  const sensorsOnRef = useRef(false);
   const reloadingRef = useRef(false);
   const lockedRef = useRef(false);
   const lockStartRef = useRef(0);
@@ -406,7 +356,7 @@ export default function App() {
   const linkUpRef = useRef(false);
   const isHostRef = useRef(false);
   const difficultyRef = useRef<Difficulty>("medium");
-  const robotsModeRef = useRef<RobotsMode>("auto");
+  const robotsModeRef = useRef<RobotsMode>("off");
   const desiredRobotsRef = useRef(0);
   const countdownStartRef = useRef(0);
   const timerEndRef = useRef(0);
@@ -552,6 +502,9 @@ export default function App() {
       streamRef.current = stream;
       setCamGranted(true);
       later(() => attachVideos(), 60);
+      // Android पर sensor permission नहीं माँगनी पड़ती — खुद चालू
+      const DOE = window.DeviceOrientationEvent as unknown as { requestPermission?: unknown } | undefined;
+      if (DOE && typeof DOE.requestPermission !== "function") requestMotion();
     } catch (e) {
       setError(cameraErrorHi(e));
     }
@@ -590,15 +543,22 @@ export default function App() {
       if (DOE && typeof DOE.requestPermission === "function") {
         try { await DOE.requestPermission(); } catch { /* ignore */ }
       }
+      if (sensorsOnRef.current) { setMotionGranted(true); return; }
+      sensorsOnRef.current = true;
+      let lastLabel = 0;
       window.addEventListener("deviceorientation", (e) => {
-        const x = (e.gamma ?? 0) / 45;
-        const y = ((e.beta ?? 45) - 45) / 45;
-        gyroRef.current.x = x;
-        gyroRef.current.y = y;
-        orientAnglesRef.current.alpha = e.alpha ?? null;
-        orientAnglesRef.current.beta = e.beta ?? null;
-        try { gunRef.current?.setGyro(x, y); } catch { /* ignore */ }
-        setMotionLive(`γ ${Math.round(e.gamma ?? 0)}° β ${Math.round(e.beta ?? 0)}°`);
+        const d = updatePose(e);
+        if (d) {
+          // camera axes → user axes (auto-rotate बंद होने पर)
+          const r = rotRef.current;
+          const wx = r === 90 ? -d.y : r === -90 ? d.y : d.x;
+          const wy = r === 90 ? d.x : r === -90 ? -d.x : d.y;
+          try { gunRef.current?.addSway(wy * 0.35, -wx * 0.35); } catch { /* ignore */ }
+        }
+        if (screenRef.current === "permission" && performance.now() - lastLabel > 300) {
+          lastLabel = performance.now();
+          setMotionLive(`γ ${Math.round(e.gamma ?? 0)}° β ${Math.round(e.beta ?? 0)}°`);
+        }
       });
       window.addEventListener("devicemotion", (e) => {
         const a = e.accelerationIncludingGravity;
@@ -959,7 +919,7 @@ export default function App() {
     if (!isHostRef.current) return;
     const s = hostSimRef.current;
     if (s.phase !== "playing") return;
-    const d = Math.min(20, Math.max(0, Math.round(dmg)));
+    const d = Math.min(80, Math.max(0, Math.round(dmg)));
     if (d <= 0) return;
     s.hh = Math.max(0, s.hh - d);
     broadcastState();
@@ -1211,6 +1171,11 @@ export default function App() {
       setPhase(s.phase === "playing" ? "playing" : "countdown");
       if (s.round > 1 || s.phase === "countdown") showRound(`⚔️ ROUND ${s.round}`);
     }
+    // Play Store game जैसा: full screen (जहाँ browser support करे)
+    try { if (!document.fullscreenElement) document.documentElement.requestFullscreen?.().catch(() => {}); } catch { /* ignore */ }
+    try {
+      (navigator as unknown as { wakeLock?: { request: (t: string) => Promise<unknown> } }).wakeLock?.request("screen").catch(() => {});
+    } catch { /* ignore */ }
     setScreen("game");
   }
 
@@ -1222,13 +1187,35 @@ export default function App() {
     later(() => setDmgNums((arr) => arr.filter((d) => d.id !== id)), 850);
   }
 
+  /** अभी crosshair के नीचे कौन सा enemy (और कौन सा हिस्सा) है? */
+  function aimHit(now: number): { t: TrackedTarget; zone: Zone } | null {
+    const tr = trackerRef.current!;
+    const d = dimsRef.current;
+    const tol = 0.008 * settingsRef.current.sensitivity / zoomRef.current;
+    const off = predScratch.current;
+    let best: { t: TrackedTarget; zone: Zone } | null = null;
+    for (const t of tr.list) {
+      if (!t.visible || !t.alive || !t.confirmed) continue;
+      tr.predictOffset(t, now, off);
+      const robot = t.kind === "robot";
+      const aspect = robot ? d.W / Math.max(1, d.H) : d.vw / Math.max(1, d.vh);
+      const zone = hitTest(t.z, 0.5 - off.dx, 0.5 - off.dy, aspect, tol);
+      if (zone && (!best || zone === "head")) best = { t, zone };
+    }
+    return best;
+  }
+
   function screenPosOfZone(t: TrackedTarget, z: Zone): { x: number; y: number } {
     const d = dimsRef.current;
     const box = z === "head" ? t.z.head : t.z.chest;
     const nx = (box.xMin + box.xMax) / 2 + (Math.random() - 0.5) * 0.02;
     const ny = (box.yMin + box.yMax) / 2 + (Math.random() - 0.5) * 0.02;
-    if (t.kind === "robot") return { x: nx * d.W, y: ny * d.H };
-    return videoToScreen(nx, ny, d.W, d.H, d.vw, d.vh);
+    const p = t.kind === "robot" ? { x: nx * d.W, y: ny * d.H } : videoToScreen(nx, ny, d.W, d.H, d.vw, d.vh);
+    const k = zoomRef.current;
+    const x = d.W / 2 + (p.x - d.W / 2) * k, y = d.H / 2 + (p.y - d.H / 2) * k;
+    // HUD घूमा हो तो उसके coords में
+    const r = rotRef.current;
+    return r === 90 ? { x: y, y: d.W - x } : r === -90 ? { x: d.H - y, y: x } : { x, y };
   }
 
   function burstSparks(x: number, y: number, head: boolean) {
@@ -1304,42 +1291,8 @@ export default function App() {
       s.vy = -20 - Math.random() * 30;
       s.life = 1.0;
       s.maxLife = 1.0;
-      s.size = 22 + Math.random() * 22;
+      s.size = 10 + Math.random() * 10;
     }
-  }
-
-  /** Gyro sign auto-calibration: optical flow से दिशा मिलाओ। */
-  function calibrateGyroSign(flowDX: number, flowDY: number) {
-    const ang = orientAnglesRef.current;
-    const cal = gyroCalRef.current;
-    if (ang.alpha === null || ang.beta === null) return;
-    if (!cal.has) {
-      cal.la = ang.alpha;
-      cal.lb = ang.beta;
-      cal.has = true;
-      return;
-    }
-    const dA = wrapDelta(ang.alpha, cal.la);
-    const dB = ang.beta - cal.lb;
-    cal.la = ang.alpha;
-    cal.lb = ang.beta;
-    cal.fx += flowDX;
-    cal.fa += dA;
-    cal.fy += flowDY;
-    cal.fb += dB;
-    cal.n += 1;
-    if (cal.n < 8) return;
-    if (Math.abs(cal.fx) > 6 && Math.abs(cal.fa) > 2) {
-      if ((cal.sx * cal.fa > 0) !== (cal.fx > 0)) cal.badX += 1;
-      else cal.badX = 0;
-      if (cal.badX >= 2) { cal.sx *= -1; cal.badX = 0; }
-    }
-    if (Math.abs(cal.fy) > 6 && Math.abs(cal.fb) > 2) {
-      if ((cal.sy * cal.fb > 0) !== (cal.fy > 0)) cal.badY += 1;
-      else cal.badY = 0;
-      if (cal.badY >= 2) { cal.sy *= -1; cal.badY = 0; }
-    }
-    cal.fx = 0; cal.fa = 0; cal.fy = 0; cal.fb = 0; cal.n = 0;
   }
 
   /**
@@ -1360,26 +1313,26 @@ export default function App() {
     const pool = holesRef.current;
     if (pool.length === 0) {
       for (let i = 0; i < 30; i++) {
-        pool.push({ x0: 0, y0: 0, a0: 0, b0: 0, fx0: 0, fy0: 0, born: 0, size: 30, rot: 0, active: false });
+        pool.push({ x0: 0, y0: 0, dir: null, fx0: 0, fy0: 0, born: 0, size: 30, rot: 0, active: false });
       }
     }
     const c = holeCursorRef.current;
     holeCursorRef.current = c + 1 >= pool.length ? 0 : c + 1;
     const h = pool[c];
-    const ang = orientAnglesRef.current;
     h.x0 = x; h.y0 = y;
-    h.a0 = ang.alpha ?? 0;
-    h.b0 = ang.beta ?? 0;
+    const cover = Math.max(d.W / Math.max(1, d.vw), d.H / Math.max(1, d.vh));
+    const focal = (Math.max(d.vw, d.vh) * cover) / 2 / Math.tan((33 * Math.PI) / 180);
+    h.dir = hasPose() ? toWorld(x, y, d.W, d.H, focal) : null;
     h.fx0 = flowTotalRef.current.x;
     h.fy0 = flowTotalRef.current.y;
     h.born = performance.now();
-    h.size = (gk === "shotgun" ? 40 : 26) + Math.random() * 14;
+    h.size = (gk === "shotgun" ? 26 : 18) + Math.random() * 8;
     h.rot = Math.random() * Math.PI * 2;
     h.active = true;
     // effects उसी जगह
     burstSparks(x, y, false);
     burstDebris(x, y, gk === "shotgun" ? 10 : 5);
-    puffDust(x, y, qualityRef.current === "low" ? 2 : 5);
+    puffDust(x, y, qualityRef.current === "low" ? 0 : 2);
   }
 
   function startReload() {
@@ -1429,21 +1382,6 @@ export default function App() {
         later(() => { audio.playEmpty(); startReload(); }, 250);
       }
       return;
-    }
-    // locked shot भी heat/harkat में चूक सकता है (shotgun हमेशा लगता है)
-    if (gk !== "shotgun") {
-      let heat = 0;
-      try { heat = gunRef.current?.getHeat() ?? 0; } catch { /* ignore */ }
-      let missP = 0;
-      if (heat > 0.4) missP += (heat - 0.4) * 0.35;
-      if (gyroRef.current.mag > 1.8) missP += 0.12;
-      if (Math.random() < missP) {
-        spawnHole();
-        if (ammoRef.current <= 0) {
-          later(() => { audio.playEmpty(); startReload(); }, 250);
-        }
-        return;
-      }
     }
     const dmg = gunDamage(gk, zone, target);
     const head = zone === "head";
@@ -1497,12 +1435,9 @@ export default function App() {
       return;
     }
     lastFireRef.current = now;
-    let target: TrackedTarget | null = null;
-    if (lockedRef.current && lockTargetRef.current >= 0) {
-      const t = trackerRef.current!.getTarget(lockTargetRef.current);
-      if (t && t.alive && t.visible && t.confirmed) target = t;
-    }
-    pullTrigger(target, lockZoneRef.current ?? "chest");
+    const hit = aimHit(now);
+    const linkOk = modeRef.current !== "online" || linkUpRef.current;
+    pullTrigger(hit && linkOk ? hit.t : null, hit?.zone ?? "chest");
   }
 
   // single: player को चोट
@@ -1682,14 +1617,13 @@ export default function App() {
     orientRef.current = orient;
     const applyLayout = () => {
       const st = orient.getState();
+      rotRef.current = st.rot;
       setDisplayRot(st.rot);
-      setLandscapeLayout(st.landscapeLayout);
-      try {
-        gunRef.current?.setDisplayMode(st.landscapeLayout ? "landscape" : "portrait");
-        if (st.rot !== 0) gunRef.current?.resize(window.innerHeight, window.innerWidth);
-        else gunRef.current?.resize();
-      } catch { /* ignore */ }
     };
+    const gunObserver = typeof ResizeObserver !== "undefined"
+      ? new ResizeObserver(() => { try { gunRef.current?.resize(); } catch { /* ignore */ } })
+      : null;
+    if (threeRef.current) gunObserver?.observe(threeRef.current);
     const unsubOrient = orient.onChange(() => applyLayout());
     orient.start();
     const onResize = () => { applyLayout(); };
@@ -1746,35 +1680,11 @@ export default function App() {
       return (coverScratch.oy + vy * O.vh * coverScratch.s) / Math.max(1, O.H);
     }
 
-    const zoneScratch = { zone: "chest" as Zone, inside: false };
-    function zoneAt(t: TrackedTarget, dx: number, dy: number): { zone: Zone; inside: boolean } {
-      // predicted boxes के against test — test point को उल्टा shift करो (same math, zero alloc)
-      const px = 0.5 - dx, py = 0.5 - dy;
-      const z = t.z;
-      if (px >= z.head.xMin && px <= z.head.xMax && py >= z.head.yMin && py <= z.head.yMax) {
-        zoneScratch.zone = "head"; zoneScratch.inside = true; return zoneScratch;
-      }
-      if (px >= z.chest.xMin && px <= z.chest.xMax && py >= z.chest.yMin && py <= z.chest.yMax) {
-        zoneScratch.zone = "chest"; zoneScratch.inside = true; return zoneScratch;
-      }
-      const inLimb =
-        (px >= z.armL.xMin && px <= z.armL.xMax && py >= z.armL.yMin && py <= z.armL.yMax) ||
-        (px >= z.armR.xMin && px <= z.armR.xMax && py >= z.armR.yMin && py <= z.armR.yMax) ||
-        (px >= z.legL.xMin && px <= z.legL.xMax && py >= z.legL.yMin && py <= z.legL.yMax) ||
-        (px >= z.legR.xMin && px <= z.legR.xMax && py >= z.legR.yMin && py <= z.legR.yMax);
-      if (inLimb) { zoneScratch.zone = "limb"; zoneScratch.inside = true; return zoneScratch; }
-      if (px >= z.full.xMin && px <= z.full.xMax && py >= z.full.yMin && py <= z.full.yMax) {
-        zoneScratch.zone = "chest"; zoneScratch.inside = true; return zoneScratch;
-      }
-      zoneScratch.zone = "chest"; zoneScratch.inside = false; return zoneScratch;
-    }
-
-    const nearScratch = { t: null as TrackedTarget | null, dist: 0 };
-    function nearestPredicted(now: number): { t: TrackedTarget | null; dist: number } {
+    const nearScratch = { t: null as TrackedTarget | null };
+    function nearestPredicted(now: number): { t: TrackedTarget | null } {
       const list = trackerRef.current!.list;
       const ps = predScratch.current;
       let best: TrackedTarget | null = null;
-      let bestD = Infinity;
       let bestEff = Infinity;
       for (let i = 0; i < list.length; i++) {
         const t = list[i];
@@ -1784,10 +1694,9 @@ export default function App() {
         const dy = t.z.centerY + ps.dy - 0.5;
         const d = dx * dx + dy * dy;
         const eff = d - t.confidence * 0.0012; // confidence tiebreak
-        if (eff < bestEff) { bestEff = eff; bestD = d; best = t; }
+        if (eff < bestEff) { bestEff = eff; best = t; }
       }
       nearScratch.t = best;
-      nearScratch.dist = best ? Math.sqrt(Math.max(0, bestD)) : Infinity;
       return nearScratch;
     }
 
@@ -1913,7 +1822,6 @@ export default function App() {
           const fl = computeFlow(prevLumaRef.current, currLumaRef.current, 80, 45);
           flowTotalRef.current.x += fl.dx;
           flowTotalRef.current.y += fl.dy;
-          calibrateGyroSign(fl.dx, fl.dy);
         }
       }
       // frame brightness → color matching adapt
@@ -1974,11 +1882,10 @@ export default function App() {
           const mo = motionIn(t.z.full);
           t.evSeg = r > 0.1;
           t.evMotion = mo > 0.08;
-          if (t.source === "hand" || (t.source === "mixed" && t.evHand)) {
-            t.confirmed = true; // hand landmarks मज़बूत सबूत
-          } else {
-            t.confirmed = r > 0.22 || mo > 0.08;
-          }
+          const dom = segCache ? segCache.blobs.find((b) => b.box.xMin <= t.z.centerX && b.box.xMax >= t.z.centerX && b.box.yMin <= t.z.centerY && b.box.yMax >= t.z.centerY)?.dom : undefined;
+          const bodyPart = dom === 1 || dom === 2 || dom === 3; // बाल / त्वचा / चेहरा
+          // hand, या पहले पूरा इंसान दिख चुका हो, या साफ़ त्वचा/चेहरा
+          t.confirmed = t.evHand || (t.evPose && r > 0.12) || (bodyPart && r > 0.3);
           t.confidence += (fuseConf(t, r, mo, false, t.evHand) - t.confidence) * 0.5;
           t.evAt = now;
         }
@@ -2061,7 +1968,7 @@ export default function App() {
           if (segR > 0.1) t.evSeg = true;
           if (mo > 0.08) t.evMotion = true;
           t.evColor = t.colorOk;
-          t.confirmed = t.colorOk && (isPoseNow || t.evHand || segR > 0.1 || (mo > 0.08 && now - t.lastSeen < 1500));
+          t.confirmed = t.colorOk && (isPoseNow || t.evHand || (t.evPose && segR > 0.12));
           t.confidence += (fuseConf(t, segR, mo, isPoseNow, t.evHand) - t.confidence) * 0.5;
           t.evAt = now;
         }
@@ -2091,10 +1998,20 @@ export default function App() {
       const seq = sendSeqRef.current;
       const lowQ = qualityRef.current === "low";
       // rotation: pose हर बार; hand/seg बारी-बारी (low-end पर seg और कम)
+      const rot = rotRef.current;
+      // frame का असली आकार रखो (दबा/खिंचा इंसान पहचान में नहीं आता)
+      const long = lowQ ? 320 : 416;
+      const k = long / Math.max(video.videoWidth, video.videoHeight);
+      const sw = Math.round(video.videoWidth * k), sh = Math.round(video.videoHeight * k);
+      const cw = rot ? sh : sw, chh = rot ? sw : sh;
+      if (dCanvas.width !== cw || dCanvas.height !== chh) { dCanvas.width = cw; dCanvas.height = chh; }
+      dCtx.setTransform(1, 0, 0, 1, 0, 0);
+      if (rot === 90) { dCtx.translate(0, chh); dCtx.rotate(-Math.PI / 2); }
+      else if (rot === -90) { dCtx.translate(cw, 0); dCtx.rotate(Math.PI / 2); }
       const tasks: DetectTasks = {
         pose: true,
         hand: poseEngine.hasHand && seq % 3 === 1,
-        seg: poseEngine.hasSeg && (lowQ ? seq % 6 === 5 : seq % 3 === 2),
+        seg: poseEngine.hasSeg && (lowQ ? seq % 9 === 8 : seq % 3 === 2),
       };
       // crop बारी-बारी: खोए enemy के आसपास (velocity drift सहित), नहीं तो
       // crosshair-zoom crop (दूर के enemy के लिए) — low पर कम बार
@@ -2118,16 +2035,17 @@ export default function App() {
           video,
           roi.x * video.videoWidth, roi.y * video.videoHeight,
           roi.w * video.videoWidth, roi.h * video.videoHeight,
-          0, 0, 320, 180
+          0, 0, sw, sh
         );
         pendingCropRef.current = roi;
       }
-      if (!roi) dCtx.drawImage(video, 0, 0, 320, 180);
+      if (!roi) dCtx.drawImage(video, 0, 0, sw, sh);
+      else tasks.seg = false;
       if (poseEngine.mode === "worker") {
         const roiSend = roi;
         createImageBitmap(dCanvas).then(
           (bmp) => {
-            const sent = poseEngine.requestDetect({ kind: "bitmap", bitmap: bmp, ts, tasks, roi: roiSend }, onDetectResult);
+            const sent = poseEngine.requestDetect({ kind: "bitmap", bitmap: bmp, ts, tasks, roi: roiSend, rot }, onDetectResult);
             if (!sent) {
               if (roiSend) pendingCropRef.current = null;
               try { bmp.close(); } catch { /* ignore */ }
@@ -2137,7 +2055,7 @@ export default function App() {
         );
       } else {
         if (roi) pendingCropRef.current = null; // main fallback: crop नहीं
-        poseEngine.requestDetect({ kind: "canvas", canvas: dCanvas, ts }, onDetectResult);
+        poseEngine.requestDetect({ kind: "canvas", canvas: dCanvas, ts, rot }, onDetectResult);
       }
     };
     detectTimer = window.setTimeout(detectTick, 120);
@@ -2145,8 +2063,8 @@ export default function App() {
     // ---- per-frame lock (prediction से smooth) + enemy fire ----
     let labelTick = 0;
     function lockFrame(now: number) {
-      const near = nearestPredicted(now);
-      const assistR = 0.15 * settingsRef.current.sensitivity;
+      const hit = aimHit(now);
+      const near = hit ? { t: hit.t } : nearestPredicted(now);
       if (!near.t) {
         labelTick++;
         if (labelTick % 12 === 0) {
@@ -2156,7 +2074,7 @@ export default function App() {
             for (let i = 0; i < list.length; i++) {
               if (list[i].visible && list[i].alive) { any = true; break; }
             }
-            setDetectLabel(any ? "निशाना लगाओ — crosshair target पर लाओ" : "कोई target नहीं — कैमरा घुमाओ / robots आ रहे हैं");
+            setDetectLabel(any ? "निशाना लगाओ — crosshair target पर लाओ" : "कोई इंसान नहीं — कैमरा घुमाओ");
           } else {
             const cal = calibrationRef.current ?? defaultProfile(oppColorRef.current);
             setDetectLabel(
@@ -2172,8 +2090,8 @@ export default function App() {
       }
       const ps = predScratch.current;
       trackerRef.current!.predictOffset(near.t, now, ps);
-      const zr = zoneAt(near.t, ps.dx, ps.dy);
-      const aiming = zr.inside || near.dist < assistR;
+      const zr = { zone: hit?.zone ?? ("chest" as Zone) };
+      const aiming = !!hit; // सिर्फ़ शरीर पर crosshair हो तभी
       if (modeRef.current === "online" && !linkUpRef.current) {
         labelTick++;
         if (labelTick % 12 === 0) setDetectLabel("📡 Reconnect हो रहा — फायर रुका है");
@@ -2372,13 +2290,26 @@ export default function App() {
       try { unsubOrient(); } catch { /* ignore */ }
       try { orient.stop(); } catch { /* ignore */ }
       orientRef.current = null;
+      rotRef.current = 0;
+      gunObserver?.disconnect();
+      firingHeldRef.current = false;
       setDisplayRot(0);
-      setLandscapeLayout(false);
       try { gunRef.current?.dispose(); } catch { /* ignore */ }
       gunRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [screen]);
+
+  function drawMuzzleStar(g: CanvasRenderingContext2D, x: number, y: number, r: number, a: number) {
+    g.fillStyle = `rgba(255,205,90,${a})`;
+    g.beginPath();
+    for (let i = 0; i < 10; i++) {
+      const rad = i % 2 ? r * 0.25 : r * (0.7 + Math.random() * 0.5);
+      const an = (i / 10) * Math.PI * 2;
+      g.lineTo(x + Math.cos(an) * rad, y + Math.sin(an) * rad);
+    }
+    g.fill();
+  }
 
   // ---- overlay drawing (called from render loop) ----
   function drawOverlay(dt: number) {
@@ -2402,6 +2333,17 @@ export default function App() {
     const MX = (vx: number): number => ocox + vx * d.vw * ocs;
     const MY = (vy: number): number => ocoy + vy * d.vh * ocs;
     const showDebug = settingsRef.current.showDebug;
+    const rot = rotRef.current;
+    const rotRad = (rot * Math.PI) / 180;
+    /** user के हिसाब से "ऊपर" रखकर draw (screen घूमी हो तब भी) */
+    const upright = (x: number, y: number, w: number, h: number, draw: (x: number, y: number, w: number) => void) => {
+      if (!rot) { draw(x, y, w); return; }
+      g.save();
+      g.translate(x + w / 2, y + h / 2);
+      g.rotate(rotRad);
+      draw(-h / 2, -w / 2, h);
+      g.restore();
+    };
     // गोल HP bar + नाम (box नहीं) — पुराने browsers के लिए fallback सहित
     const drawTargetTag = (x: number, y: number, w: number, label: string, hpFrac?: number) => {
       if (hpFrac !== undefined) {
@@ -2445,7 +2387,6 @@ export default function App() {
       g.moveTo(x + w, y + h - L); g.lineTo(x + w, y + h); g.lineTo(x + w - L, y + h);
       g.moveTo(x + L, y + h); g.lineTo(x, y + h); g.lineTo(x, y + h - L);
       g.stroke();
-      g.shadowBlur = 0;
       g.fillStyle = color;
       g.font = "bold 12px sans-serif";
       g.fillText(label, x + 4, Math.max(12, y - 6));
@@ -2491,8 +2432,6 @@ export default function App() {
         const col = isLock ? "#ff2d55" : `hsl(${r.hue} 90% 60%)`;
         g.strokeStyle = col;
         g.lineWidth = 3;
-        g.shadowColor = col;
-        g.shadowBlur = 10;
         g.beginPath(); g.arc(bx, by, R, 0, Math.PI * 2); g.stroke();
         g.beginPath(); g.arc(bx, by - R * 1.5, R * 0.52, 0, Math.PI * 2); g.stroke();
         // antenna + eyes
@@ -2503,7 +2442,6 @@ export default function App() {
         g.fillStyle = col;
         g.beginPath(); g.arc(bx - R * 0.18, by - R * 1.5, R * 0.09, 0, Math.PI * 2); g.fill();
         g.beginPath(); g.arc(bx + R * 0.18, by - R * 1.5, R * 0.09, 0, Math.PI * 2); g.fill();
-        g.shadowBlur = 0;
         // HP bar (smooth)
         t.dispHp += (t.hp - t.dispHp) * Math.min(1, dt * 10);
         if (Math.abs(t.hp - t.dispHp) < 0.5) t.dispHp = t.hp;
@@ -2519,8 +2457,7 @@ export default function App() {
         g.fillText(`${r.name} ${Math.ceil(t.dispHp)}`, bx - bw / 2, byy - 4);
         // muzzle flash
         if (t.muzzleT > 0) {
-          g.fillStyle = `rgba(255,200,80,${Math.min(1, t.muzzleT * 4)})`;
-          g.beginPath(); g.arc(bx, by - R * 0.4, R * (0.5 + Math.random() * 0.4), 0, Math.PI * 2); g.fill();
+          drawMuzzleStar(g, bx, by - R * 0.4, R * 0.6, Math.min(1, t.muzzleT * 4));
         }
         // lock ring
         if (isLock) {
@@ -2542,7 +2479,7 @@ export default function App() {
           drawBracket(ax, ay, bx - ax, by - ay, col, `${t.name}`, showHp ? t.dispHp / t.maxHp : undefined);
         } else {
           // normal play: सिर्फ़ नाम + HP bar, कोई square/box नहीं
-          drawTargetTag(ax, ay, bx - ax, `${t.name}`, showHp ? t.dispHp / t.maxHp : undefined);
+          upright(ax, ay, bx - ax, by - ay, (x, y, w) => drawTargetTag(x, y, w, t.name, showHp ? t.dispHp / t.maxHp : undefined));
         }
         // lock target → zone boxes (सिर्फ़ debug)
         if (isLock && showDebug) {
@@ -2575,8 +2512,7 @@ export default function App() {
         // enemy muzzle flash
         if (t.muzzleT > 0) {
           const mcx = MX(t.z.chestCX), mcy = MY(t.z.chestCY);
-          g.fillStyle = `rgba(255,200,80,${Math.min(1, t.muzzleT * 4)})`;
-          g.beginPath(); g.arc(mcx, mcy, 14 + Math.random() * 10, 0, Math.PI * 2); g.fill();
+          drawMuzzleStar(g, mcx, mcy, 18, Math.min(1, t.muzzleT * 4));
         }
       }
     }
@@ -2660,24 +2596,21 @@ export default function App() {
       const holes = holesRef.current;
       if (holes.length > 0) {
         const hspr = getHoleSprite();
-        const ang = orientAnglesRef.current;
-        const cal = gyroCalRef.current;
-        const useGyro = ang.alpha !== null && ang.beta !== null;
-        const ppx = cw / 55, ppy = ch / 55; // px per degree (approx FOV)
+        const focal = (Math.max(d.vw, d.vh) * ocs) / 2 / Math.tan((33 * Math.PI) / 180);
         for (let i = 0; i < holes.length; i++) {
           const h = holes[i];
           if (!h.active) continue;
           const age = (performance.now() - h.born) / 1000;
           if (age >= 20) { h.active = false; continue; }
-          let dx = 0, dy = 0;
-          if (useGyro) {
-            dx = cal.sx * wrapDelta(ang.alpha as number, h.a0) * ppx;
-            dy = cal.sy * ((ang.beta as number) - h.b0) * ppy;
+          let x: number, y: number;
+          if (h.dir && hasPose()) {
+            const p = toScreen(h.dir, cw, ch, focal);
+            if (!p) continue;
+            x = p.x; y = p.y;
           } else {
-            dx = (flowTotalRef.current.x - h.fx0) * (cw / 80);
-            dy = (flowTotalRef.current.y - h.fy0) * (ch / 45);
+            x = h.x0 + (flowTotalRef.current.x - h.fx0) * (cw / 80);
+            y = h.y0 + (flowTotalRef.current.y - h.fy0) * (ch / 45);
           }
-          const x = h.x0 + dx, y = h.y0 + dy;
           if (x < -60 || y < -60 || x > cw + 60 || y > ch + 60) continue;
           const a = age < 15 ? 0.95 : 0.95 * (1 - (age - 15) / 5);
           g.globalAlpha = a;
@@ -2705,31 +2638,38 @@ export default function App() {
           s.vx *= 1 - Math.min(1, dt * 2);
           const k = s.life / s.maxLife;
           const size = s.size * (1.4 - k * 0.4);
-          g.globalAlpha = 0.6 * k;
+          g.globalAlpha = 0.35 * k;
           g.drawImage(dspr, s.x - size / 2, s.y - size / 2, size, size);
           g.globalAlpha = 1;
         }
       }
     }
 
-    // sparks (hit feedback — खून नहीं) — गोल soft sprites, pool, कोई splice नहीं
+    // impact चिंगारी: पतली तेज़ लकीरें (कोई गोल बुलबुला नहीं)
     const sparks = sparksRef.current;
-    const spr = getSparkSprites();
     const grav = Math.min(cw, ch) * 2.2;
+    const gx = rot === 90 ? -1 : rot === -90 ? 1 : 0;
+    const gy = rot ? 0 : 1;
+    const SPARK_COLORS = ["#fff7d0", "#ffb340", "#ffe08a", "#b9b2a6", "#6f675e"];
+    g.lineCap = "round";
     for (let i = 0; i < sparks.length; i++) {
       const s = sparks[i];
       if (s.life <= 0) continue;
       s.life -= dt;
       if (s.life <= 0) continue;
-      s.vy += grav * dt;
+      s.vx += gx * grav * dt;
+      s.vy += gy * grav * dt;
       s.x += s.vx * dt;
       s.y += s.vy * dt;
-      const k = s.life / s.maxLife;
-      const size = 10 + k * 14;
-      g.globalAlpha = k;
-      g.drawImage(spr[s.sprite] ?? spr[0], s.x - size / 2, s.y - size / 2, size, size);
-      g.globalAlpha = 1;
+      g.globalAlpha = Math.min(1, (s.life / s.maxLife) * 1.5);
+      g.strokeStyle = SPARK_COLORS[s.sprite] ?? "#fff";
+      g.lineWidth = s.sprite >= 3 ? 2.5 : 1.5;
+      g.beginPath();
+      g.moveTo(s.x, s.y);
+      g.lineTo(s.x - s.vx * 0.025, s.y - s.vy * 0.025);
+      g.stroke();
     }
+    g.globalAlpha = 1;
 
     // enemy tracers — pool
     const shots = enemyShotsRef.current;
@@ -2741,13 +2681,10 @@ export default function App() {
       const k = s.life / s.maxLife;
       g.strokeStyle = `rgba(255,80,80,${0.9 * k + 0.1})`;
       g.lineWidth = 3;
-      g.shadowColor = "#ff2d55";
-      g.shadowBlur = 10;
       g.beginPath();
       g.moveTo(s.x1, s.y1);
       g.lineTo(s.x1 + (s.x2 - s.x1) * (1 - k * 0.6), s.y1 + (s.y2 - s.y1) * (1 - k * 0.6));
       g.stroke();
-      g.shadowBlur = 0;
     }
 
     // damage direction arrow
@@ -2816,7 +2753,7 @@ export default function App() {
 
       {/* ============ MAIN MENU ============ */}
       {screen === "menu" && (
-        <div className="h-full overflow-y-auto nice-scroll bg-[radial-gradient(ellipse_at_top,#12233f_0%,#05070f_60%)]">
+        <div className="screen-in h-full overflow-y-auto nice-scroll bg-[radial-gradient(ellipse_at_top,#12233f_0%,#05070f_60%)]">
           <div className="mx-auto max-w-md px-5 py-8 pb-12">
             <div className="text-center mb-6">
               <div className="mx-auto mb-3 flex h-16 w-16 items-center justify-center rounded-2xl bg-gradient-to-br from-emerald-400 to-cyan-600 shadow-[0_0_30px_rgba(34,255,136,0.5)]">
@@ -2832,7 +2769,7 @@ export default function App() {
               <Btn color="green" className="w-full !py-4 !text-lg" onClick={() => { audio.init(); audio.playClick(); setError(""); setScreen("singleSetup"); }}>
                 <User size={20} /> Single Player
               </Btn>
-              <p className="-mt-1 text-center text-[11px] text-white/45">Humans या robots vs तुम — score बनाओ</p>
+              <p className="-mt-1 text-center text-[11px] text-white/45">इंसान targets vs तुम — score बनाओ</p>
               <Btn color="blue" className="w-full !py-4 !text-lg" onClick={() => { audio.init(); audio.playClick(); setError(""); setScreen("onlineSetup"); }}>
                 <Globe size={20} /> 1v1 Online <span className="rounded bg-white/20 px-1.5 py-0.5 text-[10px]">P2P • No login</span>
               </Btn>
@@ -2865,7 +2802,7 @@ export default function App() {
 
       {/* ============ SETTINGS ============ */}
       {screen === "settings" && (
-        <div className="h-full overflow-y-auto nice-scroll p-5">
+        <div className="screen-in h-full overflow-y-auto nice-scroll p-5">
           <div className="mx-auto max-w-md">
             <div className="flex items-center gap-2">
               <button onClick={() => setScreen("menu")} className="rounded-lg bg-white/10 p-2.5 hover:bg-white/20"><ArrowLeft size={18} /></button>
@@ -2874,12 +2811,12 @@ export default function App() {
             <div className="mt-4 space-y-4">
               <div className="rounded-2xl border border-white/12 bg-white/5 p-4">
                 <div className="mb-1 flex items-center justify-between text-sm font-bold">
-                  <span className="flex items-center gap-2"><Crosshair size={16} className="text-emerald-400" /> Aim Sensitivity</span>
+                  <span className="flex items-center gap-2"><Crosshair size={16} className="text-emerald-400" /> निशाने की छूट</span>
                   <span className="font-mono text-emerald-300">{settings.sensitivity.toFixed(1)}x</span>
                 </div>
                 <input type="range" min={0.5} max={2} step={0.1} value={settings.sensitivity}
                   onChange={(e) => setSettings({ ...settings, sensitivity: Number(e.target.value) })} className="w-full" />
-                <p className="mt-1 text-[11px] text-white/45">ज़्यादा = दूर से भी lock; कम = सिर्फ़ सटीक निशाने पर</p>
+                <p className="mt-1 text-[11px] text-white/45">गोली सिर्फ़ शरीर पर लगती है; ज़्यादा = किनारे पर थोड़ी ज़्यादा छूट</p>
               </div>
               <div className="rounded-2xl border border-white/12 bg-white/5 p-4">
                 <div className="mb-1 flex items-center justify-between text-sm font-bold">
@@ -2934,7 +2871,7 @@ export default function App() {
 
       {/* ============ HOW TO PLAY ============ */}
       {screen === "howto" && (
-        <div className="h-full overflow-y-auto nice-scroll p-5">
+        <div className="screen-in h-full overflow-y-auto nice-scroll p-5">
           <div className="mx-auto max-w-md pb-10">
             <div className="flex items-center gap-2">
               <button onClick={() => setScreen("menu")} className="rounded-lg bg-white/10 p-2.5 hover:bg-white/20"><ArrowLeft size={18} /></button>
@@ -2942,7 +2879,7 @@ export default function App() {
             </div>
             <div className="mt-4 space-y-3 text-sm leading-relaxed text-white/80">
               <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-3 text-xs space-y-1.5">
-                <div className="flex gap-2"><Crosshair size={14} className="mt-0.5 shrink-0 text-rose-400" /><span>Crosshair target पर → <b>लाल lock + beep</b> → 0.3s hold → <b>AUTO fire</b> (या FIRE बटन दबाए रखो)</span></div>
+                <div className="flex gap-2"><Crosshair size={14} className="mt-0.5 shrink-0 text-rose-400" /><span>Crosshair target पर → <b>लाल lock + beep</b> → तुरंत → <b>AUTO fire</b> (या FIRE बटन दबाए रखो)</span></div>
                 <div className="flex gap-2"><Zap size={14} className="mt-0.5 shrink-0 text-amber-300" /><span>3 guns: <b>🔫Pistol 12/15 • 🎯Rifle 30/10 • 💥Shotgun 6/40</b> पास से • <b>Headshot = दोगुना</b> • सबके 200 HP</span></div>
                 <div className="flex gap-2"><Shield size={14} className="mt-0.5 shrink-0 text-emerald-400" /><span>Single में enemy भी मारता है — <b>फोन तेज़ हिलाओ (dodge)</b> या नज़र से हटो (hide)</span></div>
               </div>
@@ -2977,7 +2914,7 @@ export default function App() {
 
       {/* ============ SINGLE SETUP ============ */}
       {screen === "singleSetup" && (
-        <div className="h-full overflow-y-auto nice-scroll p-5">
+        <div className="screen-in h-full overflow-y-auto nice-scroll p-5">
           <div className="mx-auto max-w-md pb-10">
             <div className="flex items-center gap-2">
               <button onClick={() => setScreen("menu")} className="rounded-lg bg-white/10 p-2.5 hover:bg-white/20"><ArrowLeft size={18} /></button>
@@ -3014,7 +2951,7 @@ export default function App() {
 
       {/* ============ ONLINE SETUP ============ */}
       {screen === "onlineSetup" && (
-        <div className="h-full overflow-y-auto nice-scroll p-5">
+        <div className="screen-in h-full overflow-y-auto nice-scroll p-5">
           <div className="mx-auto max-w-md pb-10">
             <div className="flex items-center gap-2">
               <button onClick={() => setScreen("menu")} className="rounded-lg bg-white/10 p-2.5 hover:bg-white/20"><ArrowLeft size={18} /></button>
@@ -3050,7 +2987,7 @@ export default function App() {
 
       {/* ============ PERMISSIONS ============ */}
       {screen === "permission" && (
-        <div className="h-full overflow-y-auto nice-scroll p-5">
+        <div className="screen-in h-full overflow-y-auto nice-scroll p-5">
           <div className="mx-auto max-w-md pb-10">
             <div className="flex items-center gap-2">
               <button onClick={() => setScreen(mode === "single" ? "singleSetup" : "onlineSetup")} className="rounded-lg bg-white/10 p-2.5 hover:bg-white/20"><ArrowLeft size={18} /></button>
@@ -3108,7 +3045,7 @@ export default function App() {
 
       {/* ============ LOBBY ============ */}
       {screen === "lobby" && (
-        <div className="h-full overflow-y-auto nice-scroll p-5">
+        <div className="screen-in h-full overflow-y-auto nice-scroll p-5">
           <div className="mx-auto max-w-md pb-10">
             <h2 className="text-xl font-black">Lobby {isHost ? "(तुम Host 👑)" : "(Guest)"}</h2>
             {error && <div className="mt-3 rounded-xl border border-rose-500/50 bg-rose-500/10 p-3 text-sm text-rose-200">{error}</div>}
@@ -3253,19 +3190,19 @@ export default function App() {
 
       {/* ============ GAME ============ */}
       {screen === "game" && (
-        <div className="hud-scanlines relative h-full w-full overflow-hidden bg-black">
-          {/* auto-rotate बंद + फोन आड़ा → पूरी screen smooth ±90° (match reset नहीं) */}
-          <div
-            className={`rot-smooth absolute inset-0 ${displayRot !== 0 ? "force-rot" : ""}`}
-            style={displayRot !== 0 ? ({ "--rot": `${displayRot}deg` } as React.CSSProperties) : undefined}
-          >
+        <div className="relative h-full w-full overflow-hidden bg-black">
+          {/* camera कभी नहीं घूमता; auto-rotate बंद हो तो सिर्फ़ gun + HUD घूमते हैं */}
           <div ref={stageRef} className="absolute inset-0 will-change-transform">
             <div className={`zoom-smooth absolute inset-0 ${zoom === 2 ? "zoomed" : ""}`}>
               <video ref={videoRef} playsInline muted autoPlay className="absolute inset-0 h-full w-full object-cover" />
               <canvas ref={overlayRef} className="absolute inset-0 h-full w-full" />
             </div>
-            <canvas ref={threeRef} className="absolute inset-0 h-full w-full" />
           </div>
+          <div
+            className={`rot-smooth absolute inset-0 ${displayRot !== 0 ? "force-rot" : ""}`}
+            style={displayRot !== 0 ? ({ "--rot": `${displayRot}deg` } as React.CSSProperties) : undefined}
+          >
+          <canvas ref={threeRef} className="absolute inset-0 h-full w-full" />
           <div className="hud-vignette pointer-events-none absolute inset-0" />
 
           {flashRed > 0 && (
@@ -3276,70 +3213,29 @@ export default function App() {
             <div className="pointer-events-none absolute inset-0 animate-pulse" style={{ background: "radial-gradient(ellipse at center, transparent 55%, rgba(255,0,30,0.45) 100%)" }} />
           )}
 
-          {displayRot === 0 && (
-            <div className="landscape-only-hint pointer-events-none absolute left-1/2 top-16 z-30 -translate-x-1/2 items-center gap-2 rounded-full bg-black/70 px-4 py-2 text-xs font-bold text-amber-300">
-              <RotateCcw size={14} /> फोन आड़ा (landscape) पकड़ो
-            </div>
-          )}
-
-          {/* TOP HUD */}
-          <div className="absolute left-0 right-0 top-0 p-2.5 pt-[max(0.6rem,env(safe-area-inset-top))]">
-            <div className="mx-auto flex max-w-3xl items-start gap-2.5">
-              <HpBar hp={myHP} max={HP_MAX} color={mode === "online" ? myColor : "green"} label={`YOU • ${mode === "single" ? DIFFS[difficulty].label : playerName}`} />
-              <div className="flex flex-col items-center pt-0.5">
-                {mode === "single" ? (
-                  <>
-                    <div className="flex items-center gap-1 rounded-lg bg-black/60 px-2 py-1 font-mono text-xs font-bold">
-                      <Timer size={11} /> {Math.floor(elapsed / 60)}:{String(elapsed % 60).padStart(2, "0")}
-                    </div>
-                    <div className="mt-1 flex items-center gap-1 rounded-lg bg-amber-500/20 px-2 py-0.5 font-mono text-xs font-black text-amber-300">
-                      <Sparkles size={10} /> {score}
-                    </div>
-                    <div className="mt-0.5 text-[10px] font-bold text-white/60">💀{kills}{settings.showFps ? ` • ${fps}FPS` : ""} • {effQuality}</div>
-                  </>
-                ) : (
-                  <>
-                    <div className="flex items-center gap-1 rounded-lg bg-black/60 px-2 py-1 font-mono text-xs font-bold">
-                      <Timer size={11} /> {timeLeft}s
-                    </div>
-                    <div className="mt-1 flex items-center gap-1.5 text-[11px] font-black">
-                      <Swords size={11} className="text-white/60" />
-                      <span className="text-emerald-300">{"●".repeat(wh)}{"○".repeat(Math.max(0, WINS_NEEDED - wh))}</span>
-                      <span className="text-white/50">R{round}</span>
-                      <span className="text-rose-400">{"●".repeat(wg)}{"○".repeat(Math.max(0, WINS_NEEDED - wg))}</span>
-                    </div>
-                    <div className={`mt-0.5 flex items-center gap-1 text-[10px] font-bold ${linkUpRef.current || netStatus === "connected" ? "text-emerald-300" : "text-amber-300"}`}>
-                      {netStatus === "connected" ? <Wifi size={10} /> : <WifiOff size={10} />}
-                      {netStatus === "connected" ? `${settings.showFps ? `${fps}FPS` : "P2P"}${rtt ? ` • ${rtt}ms` : ""}` : netStatus === "reconnecting" ? `reconnect ${reconnectLeft}s` : netStatus}
-                    </div>
-                  </>
-                )}
-              </div>
-              {mode === "online" ? (
-                <HpBar hp={oppHP} max={HP_MAX} color={oppColor} label={oppName || "Opponent"} right />
-              ) : (
-                <div className="flex-1 rounded-xl border border-white/15 bg-black/55 px-2.5 py-1.5 text-center">
-                  <div className="flex items-center justify-center gap-1 text-[10px] font-bold text-white/60"><Bot size={11} /> TARGETS</div>
-                  <div className="font-mono text-xl font-black leading-none">{trackerRef.current?.aliveCount() ?? 0}</div>
-                  <div className="text-[10px] text-white/50">{GUN_SPECS[gunKind].icon} {GUN_SPECS[gunKind].name} • Head ×2</div>
-                </div>
-              )}
-            </div>
-            <div className="mx-auto mt-1.5 w-fit max-w-[92%] rounded-full border border-white/20 bg-black/65 px-3 py-1 text-center text-[11px] font-bold backdrop-blur">
-              <span className={locked ? "text-rose-400" : "text-emerald-300"}>
-                {locked ? `🔒 LOCKED ${lockZone === "head" ? "— HEADSHOT!" : lockZone === "chest" ? "— CHEST" : "— LIMB"} • AUTO FIRE` : `◉ ${detectLabel}`}
-              </span>
-            </div>
-            {qualityToast && (
-              <div className="mx-auto mt-1 w-fit max-w-[92%] rounded-full bg-black/70 px-3 py-1 text-center text-[10px] text-amber-300">{qualityToast}</div>
-            )}
-            {detectError && (
-              <div className="mx-auto mt-1 flex w-fit max-w-[92%] items-center gap-2 rounded-full bg-rose-600/85 px-3 py-1.5 text-center text-[11px] font-bold">
-                ⚠️ Detection रुक गया — game चालू है
-                <button onClick={retryDetection} className="rounded-full bg-white px-2.5 py-0.5 text-[11px] font-black text-black">Retry</button>
-              </div>
-            )}
-          </div>
+          <GameHud
+            me={{ name: mode === "single" ? "YOU" : playerName, hp: myHP, max: HP_MAX, color: mode === "online" ? myColor : "green" }}
+            enemy={mode === "online" ? { name: oppName || "Opponent", hp: oppHP, max: HP_MAX, color: oppColor } : null}
+            targets={trackerRef.current?.aliveCount() ?? 0}
+            center={mode === "single" ? `${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, "0")}` : `${timeLeft}s`}
+            sub={mode === "single"
+              ? `SCORE ${score} • KILLS ${kills}${settings.showFps ? ` • ${fps} FPS` : ""}`
+              : `R${round}  ${wh} : ${wg}${netStatus === "connected" ? (settings.showFps ? ` • ${fps} FPS` : "") : ` • ${netStatus}`}`}
+            status={detectError ? "Detection रुका — menu में Retry दबाओ" : qualityToast || (locked ? `LOCKED ${lockZone === "head" ? "HEAD" : lockZone === "chest" ? "BODY" : "हाथ/पैर"}` : detectLabel)}
+            locked={locked}
+            ammo={ammo}
+            mag={GUN_SPECS[gunKind].mag}
+            reloading={reloading}
+            gun={gunKind}
+            auto={settings.autoFire}
+            zoom={zoom}
+            onGun={(g) => switchGun(g)}
+            onAuto={() => { setSettings((s) => ({ ...s, autoFire: !s.autoFire })); audio.playClick(); }}
+            onZoom={() => { setZoom((z) => (z === 1 ? 2 : 1)); audio.playClick(); }}
+            onReload={startReload}
+            onFire={(down) => { firingHeldRef.current = down; if (down) tryManualFire(performance.now()); }}
+            onMenu={() => { firingHeldRef.current = false; setPaused(true); audio.playClick(); }}
+          />
 
           {/* CROSSHAIR + lock ring */}
           <div className="pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2">
@@ -3401,93 +3297,31 @@ export default function App() {
             </div>
           )}
 
-          {/* BOTTOM HUD */}
-          <div className="absolute bottom-0 left-0 right-0 p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
-            <div className="mx-auto flex max-w-3xl items-end justify-between gap-2">
-              <div className="rounded-xl border border-white/20 bg-black/65 px-3.5 py-2 backdrop-blur">
-                <div className="flex items-center gap-1.5 text-[10px] font-bold text-white/60">
-                  <span>{GUN_SPECS[gunKind].icon} {GUN_SPECS[gunKind].name.toUpperCase()}</span>
-                  {reloading && <span className="text-amber-300">• …</span>}
-                </div>
-                <div className={`font-mono text-3xl font-black leading-none ${ammo <= GUN_SPECS[gunKind].mag * 0.25 ? "text-rose-400" : "text-white"}`}>
-                  {ammo}<span className="text-base text-white/40">/{GUN_SPECS[gunKind].mag}</span>
-                </div>
-                <div className="mt-1 flex gap-[3px]">
-                  {Array.from({ length: 10 }).map((_, i) => (
-                    <div key={i} className={`h-2.5 w-2 rounded-sm ${i < Math.ceil((ammo / GUN_SPECS[gunKind].mag) * 10) ? "bg-amber-400" : "bg-white/15"}`} />
+          {/* MENU / PAUSE + settings */}
+          {paused && (
+            <div className="screen-in absolute inset-0 z-40 flex items-center justify-center bg-black/80 p-3">
+              <div className="max-h-full w-80 overflow-y-auto rounded-2xl border border-white/15 bg-[#0b0f1c] p-4 text-center">
+                <h3 className="text-xl font-black">{mode === "single" ? "PAUSED" : "MENU (match चालू है)"}</h3>
+                <div className="mt-3 space-y-2 text-left text-sm font-bold">
+                  {([["autoFire", "Auto fire"], ["sound", "Sound"], ["vibration", "Vibration"], ["showFps", "FPS counter"]] as const).map(([key, label]) => (
+                    <div key={key} className="flex items-center justify-between rounded-lg bg-white/5 px-3 py-1.5">
+                      <span>{label}</span>
+                      <Toggle on={settings[key]} onClick={() => setSettings((s) => ({ ...s, [key]: !s[key] }))} />
+                    </div>
                   ))}
+                  <div className="rounded-lg bg-white/5 px-3 py-2">
+                    <div className="mb-1">निशाने की छूट {settings.sensitivity.toFixed(1)}x</div>
+                    <input type="range" min={0.5} max={2} step={0.1} value={settings.sensitivity} className="w-full"
+                      onChange={(e) => { const v = Number(e.target.value); setSettings((s) => ({ ...s, sensitivity: v })); }} />
+                  </div>
+                </div>
+                <div className="mt-3 space-y-2">
+                  {detectError && <Btn color="amber" className="w-full !py-2.5" onClick={retryDetection}><RefreshCw size={16} /> Retry Detection</Btn>}
+                  <Btn color="green" className="w-full !py-2.5" onClick={() => { setPaused(false); audio.playClick(); }}><Play size={16} /> Resume</Btn>
+                  {mode === "single" && <Btn color="blue" className="w-full !py-2.5" onClick={() => { audio.playClick(); enterGame(); }}><RotateCcw size={16} /> Restart</Btn>}
+                  <Btn color="ghost" className="w-full !py-2.5" onClick={quitToMenuFromGame}>Quit to Menu</Btn>
                 </div>
               </div>
-              <div className="flex items-end gap-2">
-                <div className="flex flex-col gap-2">
-                  <button
-                    onClick={() => { setSettings((s) => ({ ...s, autoFire: !s.autoFire })); audio.playClick(); }}
-                    className={`rounded-lg px-3 py-1.5 text-[11px] font-black backdrop-blur active:scale-95 ${settings.autoFire ? "bg-emerald-500/80 text-black" : "bg-white/15 text-white/80 border border-white/25"}`}
-                    title="Auto fire on/off"
-                  >
-                    AUTO {settings.autoFire ? "ON" : "OFF"}
-                  </button>
-                  <button
-                    onClick={() => switchGun()}
-                    className="rounded-lg border border-cyan-500/50 bg-cyan-500/20 px-3 py-1.5 text-[11px] font-black text-cyan-200 backdrop-blur active:scale-95"
-                    title="Gun बदलो"
-                  >
-                    🔄 {GUN_SPECS[GUN_ORDER[(GUN_ORDER.indexOf(gunKind) + 1) % GUN_ORDER.length]].icon}
-                  </button>
-                  <button
-                    onClick={() => { setZoom((z) => (z === 1 ? 2 : 1)); audio.playClick(); }}
-                    className={`rounded-lg px-3 py-1.5 text-[11px] font-black backdrop-blur active:scale-95 ${zoom === 2 ? "bg-amber-500/80 text-black" : "bg-white/15 text-white/80 border border-white/25"}`}
-                    title="2x zoom (दूर के enemy)"
-                  >
-                    🔍 {zoom}x
-                  </button>
-                </div>
-                {mode === "single" && (
-                  <button onClick={() => { setPaused(true); audio.playClick(); }} className="rounded-xl border border-white/20 bg-black/65 p-3 text-white/80 backdrop-blur active:scale-95" title="Pause">
-                    <Pause size={18} />
-                  </button>
-                )}
-                <button onClick={startReload} disabled={reloading || ammo >= GUN_SPECS[gunKind].mag}
-                  className="flex items-center gap-1.5 rounded-xl border border-amber-500/60 bg-amber-500/25 px-4 py-3 font-extrabold text-amber-200 backdrop-blur active:scale-95 disabled:opacity-40">
-                  <RefreshCw size={18} className={reloading ? "animate-spin" : ""} />
-                  {reloading ? "…" : "RLD"}
-                </button>
-                <button
-                  onPointerDown={(e) => { e.preventDefault(); firingHeldRef.current = true; tryManualFire(performance.now()); }}
-                  onPointerUp={() => { firingHeldRef.current = false; }}
-                  onPointerLeave={() => { firingHeldRef.current = false; }}
-                  onPointerCancel={() => { firingHeldRef.current = false; }}
-                  onContextMenu={(e) => e.preventDefault()}
-                  className="flex h-[76px] w-[76px] touch-none select-none items-center justify-center rounded-full border-2 border-rose-500/70 bg-rose-600/40 font-black text-rose-100 shadow-[0_0_20px_rgba(255,45,85,0.5)] backdrop-blur active:scale-90 active:bg-rose-600/70"
-                  title="Fire (दबाए रखो)"
-                >
-                  FIRE
-                </button>
-                <button onClick={quitToMenuFromGame} className="rounded-xl border border-white/20 bg-black/65 p-3 text-white/70 backdrop-blur active:scale-95" title="Quit">
-                  <X size={18} />
-                </button>
-              </div>
-            </div>
-          </div>
-
-          {/* PAUSE (single) */}
-          {paused && mode === "single" && (
-            <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/75 backdrop-blur-sm">
-              <div className="w-72 rounded-2xl border border-white/15 bg-[#0b0f1c] p-5 text-center">
-                <Pause size={32} className="mx-auto mb-2 text-amber-300" />
-                <h3 className="text-xl font-black">PAUSED</h3>
-                <p className="mb-4 text-xs text-white/50">Score {score} • 💀 {kills}</p>
-                <div className="space-y-2">
-                  <Btn color="green" className="w-full" onClick={() => { setPaused(false); audio.playClick(); }}><Play size={16} /> Resume</Btn>
-                  <Btn color="blue" className="w-full" onClick={() => { audio.playClick(); enterGame(); }}><RotateCcw size={16} /> Restart</Btn>
-                  <Btn color="ghost" className="w-full" onClick={quitToMenuFromGame}>Quit to Menu</Btn>
-                </div>
-              </div>
-            </div>
-          )}
-          {displayRot !== 0 && (
-            <div className="pointer-events-none absolute left-1/2 top-2 z-30 -translate-x-1/2 rounded-full bg-black/70 px-3 py-1 text-[10px] font-bold text-cyan-300">
-              🔄 Auto-rotate: gravity landscape ({displayRot}°) {landscapeLayout ? "• wide gun" : ""}
             </div>
           )}
           </div>

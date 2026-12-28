@@ -37,8 +37,10 @@ export class OrientationManager {
   private onMotion = (e: DeviceMotionEvent) => {
     const a = e.accelerationIncludingGravity;
     if (!a) return;
-    const x = a.x ?? 0;
-    const y = a.y ?? 0;
+    // iPhone/iPad gravity का चिन्ह Android से उल्टा देता है
+    const sign = /iP(hone|ad|od)/.test(navigator.userAgent) ? -1 : 1;
+    const x = (a.x ?? 0) * sign;
+    const y = (a.y ?? 0) * sign;
     if (!this.hasGravity) {
       this.gx = x;
       this.gy = y;
